@@ -27,3 +27,4 @@ dev = [
 
 [tool.ruff]
 line-length = 88
+extend-exclude = ["src/notebooks"]
