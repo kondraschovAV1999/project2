@@ -16,7 +16,9 @@ dependencies = [
     "typesafe_sdk",
     "python-dotenv",
     "scikit-learn",
-    "duckdb"
+    "duckdb",
+    "xgboost",
+    "lightgbm"
 ]
 
 [project.optional-dependencies]

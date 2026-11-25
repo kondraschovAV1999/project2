@@ -1,49 +1,99 @@
 import argparse
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 from dotenv import load_dotenv
 
 from src.models.classical import classical_models
 from src.models.jev import JevModel
-from src.utils.data import load
-from src.utils.eval import compare_table, log_loss_score
-from src.utils.features import aggregate, engineer_features
+from src.utils.data import DEFAULT_CHURN_RATIO, load, sample_splits
+from src.utils.eval import DEFAULT_THRESHOLD, binarize, compare_table, score_model
+from src.utils.features import FEATURES, aggregate, engineer_features
 from src.utils.validate import validate_pipeline
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUTPUT_DIR = ROOT / "data" / "output"
+
+load_dotenv(ROOT / ".env")
 
 
-def split_users(msnos, test_size: float = 0.2, seed: int = 42) -> tuple[list, list]:
-    msnos = list(msnos)
-    rng = np.random.default_rng(seed)
-    n = len(msnos)
-    n_holdout = max(1, min(round(n * test_size), n - 1))
-    holdout = set(rng.choice(msnos, size=n_holdout, replace=False))
-    train = [m for m in msnos if m not in holdout]
-    return train, sorted(holdout)
+def _now_local() -> datetime:
+    return datetime.now(tz=timezone.utc).astimezone()
+
+
+def _make_run_dir(output_dir) -> Path:
+    base = Path(output_dir) if output_dir is not None else DEFAULT_OUTPUT_DIR
+    run_dir = base / _now_local().strftime("%Y%m%d_%H%M")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def _build_predictions(probas, msnos, y_true, threshold: float) -> pd.DataFrame:
+    df = pd.DataFrame({"msno": msnos, "y_true": y_true.values})
+    for name, probs in probas.items():
+        df[f"{name}_prob"] = probs
+        df[f"{name}_pred"] = binarize(probs, threshold)
+    return df
+
+
+def _build_config(
+    *,
+    train_size: int,
+    seed: int,
+    cutoff_date: str,
+    churn_ratio: float,
+    threshold: float,
+    y_train,
+    y_test,
+    model_names: list[str],
+) -> dict:
+    return {
+        "timestamp": _now_local().isoformat(timespec="seconds"),
+        "seed": seed,
+        "cutoff_date": cutoff_date,
+        "threshold": threshold,
+        "train_size": train_size,
+        "test_size": 2 * train_size,
+        "churn_ratio": churn_ratio,
+        "n_train": len(y_train),
+        "n_train_churn": int(y_train.sum()),
+        "n_train_non": int((y_train == 0).sum()),
+        "n_test": len(y_test),
+        "n_test_churn": int(y_test.sum()),
+        "n_test_non": int((y_test == 0).sum()),
+        "models": model_names,
+        "features": list(FEATURES),
+    }
 
 
 def run(
-    size: int = 50,
+    train_size: int = 50,
     seed: int = 42,
     cutoff_date: str = "2017-01-31",
-    test_size: float = 0.2,
+    churn_ratio: float = DEFAULT_CHURN_RATIO,
+    threshold: float = DEFAULT_THRESHOLD,
     with_jev: bool = True,
     with_classical: bool = True,
+    save: bool = True,
+    output_dir=None,
     verbose: bool = True,
 ):
-    df, df_train = load(size=size, seed=seed, cutoff_date=cutoff_date)
-    df = engineer_features(df, cutoff_date=cutoff_date)
+    train_df, test_df = sample_splits(train_size, seed, churn_ratio)
+
+    feat_train = engineer_features(load(train_df["msno"].tolist(), cutoff_date), cutoff_date)
+    feat_test = engineer_features(load(test_df["msno"].tolist(), cutoff_date), cutoff_date)
+
     if verbose:
-        validate_pipeline(df, df_train, cutoff_date=cutoff_date)
+        validate_pipeline(feat_train, train_df, cutoff_date=cutoff_date)
 
-    X = aggregate(df)
-    labels = df_train.set_index("msno")["is_churn"]
+    X_train = aggregate(feat_train)
+    X_test = aggregate(feat_test)
 
-    train_users, holdout_users = split_users(list(X.index), test_size=test_size, seed=seed)
-    X_holdout = X.loc[holdout_users]
-    y_holdout = labels.loc[holdout_users]
+    y_train = train_df.set_index("msno")["is_churn"].reindex(X_train.index)
+    y_test = test_df.set_index("msno")["is_churn"].reindex(X_test.index)
 
     models = []
     if with_classical:
@@ -52,39 +102,66 @@ def run(
         models.append(JevModel())
 
     scores = {}
+    probas = {}
     for model in models:
         if model.name == "jev":
-            y_pred = model.predict_proba(X, users=holdout_users)
+            y_prob = model.predict_proba(X_test, users=list(X_test.index))
         else:
-            model.fit(X.loc[train_users], labels.loc[train_users])
-            y_pred = model.predict_proba(X_holdout)
+            model.fit(X_train, y_train)
+            y_prob = model.predict_proba(X_test)
 
-        scores[model.name] = log_loss_score(y_holdout.values, y_pred)
+        probas[model.name] = np.asarray(y_prob, dtype=float)
+        scores[model.name] = score_model(y_test.values, y_prob, threshold=threshold)
         if verbose:
-            print(f"{model.name}: {scores[model.name]:.5f}")
+            print(f"{model.name}: {scores[model.name]}")
 
     table = compare_table(scores)
     print(table.to_string(index=False))
+
+    if save:
+        run_dir = _make_run_dir(output_dir)
+        pred_df = _build_predictions(probas, list(X_test.index), y_test, threshold)
+        config = _build_config(
+            train_size=train_size,
+            seed=seed,
+            cutoff_date=cutoff_date,
+            churn_ratio=churn_ratio,
+            threshold=threshold,
+            y_train=y_train,
+            y_test=y_test,
+            model_names=[m.name for m in models],
+        )
+        pred_df.to_csv(run_dir / "predictions.csv", index=False)
+        table.to_csv(run_dir / "metrics.csv", index=False)
+        (run_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+        print(f"Saved to {run_dir}")
+
     return table
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run churn-prediction pipeline.")
-    parser.add_argument("--size", type=int, default=50)
+    parser.add_argument("--train-size", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cutoff", default="2017-01-31")
-    parser.add_argument("--test-size", type=float, default=0.2)
+    parser.add_argument("--churn-ratio", type=float, default=DEFAULT_CHURN_RATIO)
+    parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--no-save", action="store_true")
     parser.add_argument("--no-jev", action="store_true")
     parser.add_argument("--no-classical", action="store_true")
     args = parser.parse_args()
 
     run(
-        size=args.size,
+        train_size=args.train_size,
         seed=args.seed,
         cutoff_date=args.cutoff,
-        test_size=args.test_size,
+        churn_ratio=args.churn_ratio,
+        threshold=args.threshold,
         with_jev=not args.no_jev,
         with_classical=not args.no_classical,
+        save=not args.no_save,
+        output_dir=args.output_dir,
     )
 
 

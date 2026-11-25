@@ -1,33 +1,21 @@
 import numpy as np
+from lightgbm import LGBMClassifier
 from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
+from xgboost import XGBClassifier
 
 
 def _build_estimators(random_state: int = 42) -> list[tuple[str, object]]:
-    estimators = [
+    return [
         ("logistic_regression", LogisticRegression(max_iter=1000, random_state=random_state)),
         (
             "random_forest",
             RandomForestClassifier(n_estimators=100, random_state=random_state, n_jobs=-1),
         ),
         ("gradient_boosting", GradientBoostingClassifier(random_state=random_state)),
+        ("xgboost", XGBClassifier(random_state=random_state)),
+        ("lightgbm", LGBMClassifier(random_state=random_state, verbose=-1)),
     ]
-
-    try:
-        from xgboost import XGBClassifier
-
-        estimators.append(("xgboost", XGBClassifier(random_state=random_state)))
-    except ImportError:
-        pass
-
-    try:
-        from lightgbm import LGBMClassifier
-
-        estimators.append(("lightgbm", LGBMClassifier(random_state=random_state, verbose=-1)))
-    except ImportError:
-        pass
-
-    return estimators
 
 
 class ClassicalModel:

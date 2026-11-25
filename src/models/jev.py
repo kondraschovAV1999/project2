@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+from tqdm import tqdm
 from typesafe_sdk import Noul, TypeSafeClient
 
 from src.utils.features import FEATURES
@@ -57,7 +58,7 @@ class JevModel:
         probs = []
 
         with TypeSafeClient(model=self.model) as client:
-            for msno in msnos:
+            for msno in tqdm(msnos, desc=self.name):
                 state = self._to_json(X.loc[msno])
                 response = client.system_one(
                     state=state,

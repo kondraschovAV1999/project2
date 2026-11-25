@@ -11,32 +11,55 @@ TRAIN_PATH = (RAW_DIR / "train.csv").as_posix()
 USER_LOGS_PATH = (RAW_DIR / "user_logs.csv").as_posix()
 MEMBERS_PATH = (RAW_DIR / "members_v3.csv").as_posix()
 
+DEFAULT_CHURN_RATIO = 0.06
 
-def load(
-    size: int = 50,
+
+def sample_splits(
+    train_size: int = 50,
     seed: int = 42,
-    cutoff_date: str = "2017-01-31",
+    churn_ratio: float = DEFAULT_CHURN_RATIO,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Sample `size` users and join their transactions/logs/members up to the cutoff.
+    """Sample disjoint train and test user sets from train.csv.
 
-    Returns:
-        df: joined per-transaction rows for the sampled users, sorted by msno then date.
-        df_train: the sampled rows of train.csv (with `msno` and `is_churn`).
+    Train: `train_size` users at ~`churn_ratio` churn (natural prevalence).
+    Test:  balanced, `2 * train_size` users (train_size churn + train_size non-churn),
+           disjoint from train. Counts are capped when a class runs out.
     """
+    con = duckdb.connect()
+    train_all = con.execute(
+        f"SELECT msno, is_churn FROM read_csv_auto('{TRAIN_PATH}')"
+    ).df()
+
+    churn = train_all[train_all["is_churn"] == 1]
+    non_churn = train_all[train_all["is_churn"] == 0]
+
+    n_train_churn = min(max(1, round(train_size * churn_ratio)), len(churn))
+    n_train_non = min(train_size - n_train_churn, len(non_churn))
+
+    train_churn = churn.sample(n=n_train_churn, random_state=seed)
+    train_non = non_churn.sample(n=n_train_non, random_state=seed + 1)
+
+    test_per_class = train_size
+    remaining_churn = churn.drop(index=train_churn.index)
+    remaining_non = non_churn.drop(index=train_non.index)
+
+    n_test_churn = min(test_per_class, len(remaining_churn))
+    n_test_non = min(test_per_class, len(remaining_non))
+
+    test_churn = remaining_churn.sample(n=n_test_churn, random_state=seed + 2)
+    test_non = remaining_non.sample(n=n_test_non, random_state=seed + 3)
+
+    train_df = pd.concat([train_churn, train_non])
+    test_df = pd.concat([test_churn, test_non])
+    return train_df, test_df
+
+
+def load(msnos, cutoff_date: str = "2017-01-31") -> pd.DataFrame:
+    """Join transactions/logs/members for the given msnos up to the cutoff."""
     cutoff_int = int(pd.Timestamp(cutoff_date).strftime("%Y%m%d"))
 
     con = duckdb.connect()
-
-    con.execute(
-        f"""
-        CREATE TEMP TABLE sampled_train AS
-        SELECT *
-        FROM read_csv_auto('{TRAIN_PATH}')
-        USING SAMPLE reservoir({size} ROWS) REPEATABLE ({seed});
-        """
-    )
-
-    df_train = con.execute("SELECT * FROM sampled_train").df()
+    con.register("sampled_train", pd.DataFrame({"msno": list(msnos)}))
 
     df = con.execute(
         f"""
@@ -88,4 +111,4 @@ def load(
         """
     ).df()
 
-    return df, df_train
+    return df
