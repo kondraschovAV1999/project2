@@ -4,11 +4,13 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
     balanced_accuracy_score,
     f1_score,
     log_loss,
     precision_score,
     recall_score,
+    roc_auc_score,
 )
 
 DEFAULT_THRESHOLD = 0.5
@@ -33,7 +35,11 @@ def binary_metrics(y_true, y_bin) -> dict:
 
 
 def score_model(y_true, y_prob, threshold: float = DEFAULT_THRESHOLD) -> dict:
-    metrics = {"log_loss": log_loss_score(y_true, y_prob)}
+    metrics = {
+        "log_loss": log_loss_score(y_true, y_prob),
+        "roc_auc": float(roc_auc_score(y_true, y_prob)),
+        "pr_auc": float(average_precision_score(y_true, y_prob)),
+    }
     metrics.update(binary_metrics(y_true, binarize(y_prob, threshold)))
     return metrics
 
