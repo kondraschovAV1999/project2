@@ -1,6 +1,6 @@
 import pandas as pd
 
-USER_FEATURES = ("city", "registered_via", "registration_duration")
+USER_FEATURES = ("registration_duration",)
 
 AGG_FEATURES = (
     "total_transactions",
@@ -81,8 +81,6 @@ def aggregate(df: pd.DataFrame) -> pd.DataFrame:
     for msno, group in df.groupby("msno", sort=False):
         index.append(msno)
         row = {
-            "city": int(group["city"].iloc[0]),
-            "registered_via": int(group["registered_via"].iloc[0]),
             "registration_duration": int(group["registration_duration"].iloc[-1]),
         }
         row.update(_aggregate_group(group))

@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
+from sklearn.metrics import classification_report
 
 from src.models.classical import classical_models
 from src.models.jev import JevModel
@@ -31,24 +32,30 @@ def _make_run_dir(output_dir) -> Path:
     return run_dir
 
 
-def _build_predictions(probas, msnos, y_true, threshold: float) -> pd.DataFrame:
+def _build_predictions(
+        probas,
+        msnos,
+        y_true,
+        thresholds: dict[str, float],
+) -> pd.DataFrame:
     df = pd.DataFrame({"msno": msnos, "y_true": y_true.values})
     for name, probs in probas.items():
         df[f"{name}_prob"] = probs
-        df[f"{name}_pred"] = binarize(probs, threshold)
+        df[f"{name}_pred"] = binarize(probs, thresholds[name])
     return df
 
 
 def _build_config(
-    *,
-    train_size: int,
-    seed: int,
-    cutoff_date: str,
-    churn_ratio: float,
-    threshold: float,
-    y_train,
-    y_test,
-    model_names: list[str],
+        *,
+        train_size: int,
+        test_size: int,
+        seed: int,
+        cutoff_date: str,
+        churn_ratio: float,
+        threshold: float,
+        y_train,
+        y_test,
+        model_names: list[str],
 ) -> dict:
     return {
         "timestamp": _now_local().isoformat(timespec="seconds"),
@@ -56,7 +63,7 @@ def _build_config(
         "cutoff_date": cutoff_date,
         "threshold": threshold,
         "train_size": train_size,
-        "test_size": 2 * train_size,
+        "test_size": test_size,
         "churn_ratio": churn_ratio,
         "n_train": len(y_train),
         "n_train_churn": int(y_train.sum()),
@@ -70,18 +77,19 @@ def _build_config(
 
 
 def run(
-    train_size: int = 50,
-    seed: int = 42,
-    cutoff_date: str = "2017-01-31",
-    churn_ratio: float = DEFAULT_CHURN_RATIO,
-    threshold: float = DEFAULT_THRESHOLD,
-    with_jev: bool = True,
-    with_classical: bool = True,
-    save: bool = True,
-    output_dir=None,
-    verbose: bool = True,
+        train_size: int = 50,
+        test_size: int = 50,
+        seed: int = 42,
+        cutoff_date: str = "2017-01-31",
+        churn_ratio: float = DEFAULT_CHURN_RATIO,
+        threshold: float = DEFAULT_THRESHOLD,
+        with_jev: bool = True,
+        with_classical: bool = True,
+        save: bool = True,
+        output_dir=None,
+        verbose: bool = True,
 ):
-    train_df, test_df = sample_splits(train_size, seed, churn_ratio)
+    train_df, test_df = sample_splits(train_size, test_size, seed, churn_ratio)
 
     feat_train = engineer_features(load(train_df["msno"].tolist(), cutoff_date), cutoff_date)
     feat_test = engineer_features(load(test_df["msno"].tolist(), cutoff_date), cutoff_date)
@@ -103,15 +111,23 @@ def run(
 
     scores = {}
     probas = {}
+    thresholds = {}
     for model in models:
         if model.name == "jev":
+            model.fit(X_train, y_train)
             y_prob = model.predict_proba(X_test, users=list(X_test.index))
+            probas[model.name] = np.asarray(y_prob, dtype=float)
+            scores[model.name] = score_model(y_test.values, y_prob, threshold=model.threshold_)
+            thresholds[model.name] = model.threshold_
+            preds = binarize(y_prob, model.threshold_)
+            print(model.name)
+            print(classification_report(y_test, preds))
         else:
             model.fit(X_train, y_train)
             y_prob = model.predict_proba(X_test)
-
-        probas[model.name] = np.asarray(y_prob, dtype=float)
-        scores[model.name] = score_model(y_test.values, y_prob, threshold=threshold)
+            probas[model.name] = np.asarray(y_prob, dtype=float)
+            scores[model.name] = score_model(y_test.values, y_prob, threshold=threshold)
+            thresholds[model.name] = threshold
         if verbose:
             print(f"{model.name}: {scores[model.name]}")
 
@@ -120,9 +136,10 @@ def run(
 
     if save:
         run_dir = _make_run_dir(output_dir)
-        pred_df = _build_predictions(probas, list(X_test.index), y_test, threshold)
+        pred_df = _build_predictions(probas, list(X_test.index), y_test, thresholds)
         config = _build_config(
             train_size=train_size,
+            test_size=test_size,
             seed=seed,
             cutoff_date=cutoff_date,
             churn_ratio=churn_ratio,
@@ -142,6 +159,7 @@ def run(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run churn-prediction pipeline.")
     parser.add_argument("--train-size", type=int, default=50)
+    parser.add_argument("--test-size", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cutoff", default="2017-01-31")
     parser.add_argument("--churn-ratio", type=float, default=DEFAULT_CHURN_RATIO)
@@ -154,6 +172,7 @@ def main() -> None:
 
     run(
         train_size=args.train_size,
+        test_size=args.test_size,
         seed=args.seed,
         cutoff_date=args.cutoff,
         churn_ratio=args.churn_ratio,

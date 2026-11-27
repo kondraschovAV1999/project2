@@ -47,7 +47,7 @@ def validate_pipeline(
     print(f"OK: Zero temporal leakage (all transaction_date <= {cutoff_date}).")
 
     neg_duration = (df["membership_duration"] < 0).sum()
-    pre_reg_tx = (df["transaction_date"] < df["registration_init_time"]).sum()
+    pre_reg_tx = (df["transaction_date"] < df["registration_init_time"]).fillna(False).sum()
     print(f"Rows with expire_date < transaction_date (cancellations/adjustments): {neg_duration}")
     print(f"Rows with transaction_date < registration_init_time: {pre_reg_tx}")
 
