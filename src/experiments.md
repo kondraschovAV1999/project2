@@ -114,6 +114,19 @@ python -m src.experiments --ids 1a,2b         # run a subset
 python -m src.experiments --ids 10            # largest (timing comparison)
 ```
 
+## Visualization
+
+```bash
+python -m src.visualize                       # f1 + pr_auc charts
+python -m src.visualize --metrics f1,log_loss
+```
+
+Writes to `data/output/experiments/charts/`:
+
+- `jev_ablations_{metric}.png` — experiments 1a–5b (JEV only), error bars = std
+- `size_{metric}.png` — experiments 6–10 (x = training size), JEV vs best
+  classical model; error bars only where multiple seeds ran (6–8)
+
 ## Caveats
 
 - Threshold tuning on `train=50` (~3 churn) is near-noise; treat F1-at-threshold
