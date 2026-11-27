@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
-from sklearn.metrics import classification_report
 
 from src.models.classical import classical_models
 from src.models.jev import JevModel
@@ -37,11 +36,19 @@ def _build_predictions(
         msnos,
         y_true,
         thresholds: dict[str, float],
+        choices: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     df = pd.DataFrame({"msno": msnos, "y_true": y_true.values})
     for name, probs in probas.items():
-        df[f"{name}_prob"] = probs
-        df[f"{name}_pred"] = binarize(probs, thresholds[name])
+        if name == "jev":
+            df["jev_noul"] = probs
+            df["jev_pred"] = binarize(probs, thresholds[name])
+            if choices is not None:
+                df["jev_choice"] = choices["choice"].reindex(msnos).tolist()
+                df["jev_choice_prob"] = choices["churn_prob"].reindex(msnos).tolist()
+        else:
+            df[f"{name}_prob"] = probs
+            df[f"{name}_pred"] = binarize(probs, thresholds[name])
     return df
 
 
@@ -107,11 +114,12 @@ def run(
     if with_classical:
         models.extend(classical_models(random_state=seed))
     if with_jev:
-        models.append(JevModel())
+        models.append(JevModel(include_transactions=False, calibrate=False, include_choice=True))
 
     scores = {}
     probas = {}
     thresholds = {}
+    choices = None
     for model in models:
         if model.name == "jev":
             model.fit(X_train, y_train)
@@ -119,9 +127,10 @@ def run(
             probas[model.name] = np.asarray(y_prob, dtype=float)
             scores[model.name] = score_model(y_test.values, y_prob, threshold=model.threshold_)
             thresholds[model.name] = model.threshold_
-            preds = binarize(y_prob, model.threshold_)
-            print(model.name)
-            print(classification_report(y_test, preds))
+            if model.include_choice:
+                choices = model.predict_choice(
+                    X_test, users=list(X_test.index)
+                ).set_index("msno")
         else:
             model.fit(X_train, y_train)
             y_prob = model.predict_proba(X_test)
@@ -136,7 +145,7 @@ def run(
 
     if save:
         run_dir = _make_run_dir(output_dir)
-        pred_df = _build_predictions(probas, list(X_test.index), y_test, thresholds)
+        pred_df = _build_predictions(probas, list(X_test.index), y_test, thresholds, choices=choices)
         config = _build_config(
             train_size=train_size,
             test_size=test_size,
