@@ -8,14 +8,17 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score, make_scorer, precision_recall_curve
 from sklearn.model_selection import TunedThresholdClassifierCV
 from tqdm import tqdm
-from typesafe_sdk import Noul, TypeSafeClient
+from typesafe_sdk import Choice, Noul, TypeSafeClient
 
 from src.utils.features import FEATURES
 
-AGG_PROMPT = """
+TASK_PROMPT = """
 Your job is to forecast if a user WILL NOT make a new service subscription transaction
 within 30 days after the current membership expiration date (i.e., whether the user will churn).
+""".strip()
 
+
+CONTEXT_PROMPT = """
 You will be given a JSON object of aggregated features describing a user's subscription
 history and listening activity up to a cutoff date:
 
@@ -40,6 +43,9 @@ history and listening activity up to a cutoff date:
 """.strip()
 
 
+AGG_PROMPT = TASK_PROMPT + "\n\n" + CONTEXT_PROMPT
+
+
 TX_PROMPT = """
 You will additionally be given a chronological list of the user's transaction records,
 where each record contains transaction details and the user's listening activity on that date:
@@ -58,6 +64,14 @@ where each record contains transaction details and the user's listening activity
 - num_unq: number of unique songs played.
 - total_secs: total seconds of music played (0.0 = no activity that date).
 """.strip()
+
+
+CHOICE_INSTRUCTION = "Classify whether the user will churn."
+
+CHURN_CRITERIA = {
+    "churn": "The user will not renew within 30 days.",
+    "no_churn": "The user will renew within 30 days.",
+}
 
 
 TRANSACTION_FIELDS = (
@@ -81,6 +95,19 @@ def _default_prompt(include_transactions: bool) -> str:
     if include_transactions:
         return AGG_PROMPT + "\n\n" + TX_PROMPT
     return AGG_PROMPT
+
+
+def _default_choice_prompt(include_transactions: bool) -> str:
+    """Choice instructions: parameter descriptions only (no output task).
+
+    The churn/no-churn definitions live in ``CHURN_CRITERIA``, so the choice
+    instructions drop the ``TASK_PROMPT`` sentence that tells the model what
+    to produce.
+    """
+    prompt = CHOICE_INSTRUCTION + "\n\n" + CONTEXT_PROMPT
+    if include_transactions:
+        prompt += "\n\n" + TX_PROMPT
+    return prompt
 
 
 def _scalar(value: Any) -> Any:
@@ -120,13 +147,16 @@ class JevModel:
         cv: int = 5,
         pos_label: int = 1,
         include_transactions: bool = False,
+        include_choice: bool = False,
         output_dir: str | Path | None = None,
     ):
         self.model = model
         self.include_transactions = include_transactions
+        self.include_choice = include_choice
         self.prompt = (
             prompt if prompt is not None else _default_prompt(include_transactions)
         )
+        self.choice_prompt = _default_choice_prompt(include_transactions)
         self.calibrate = calibrate
         self.tune_threshold = tune_threshold
         self.threshold = threshold
@@ -155,6 +185,9 @@ class JevModel:
 
         # Cache raw JEV predictions to avoid repeated API calls.
         self._prediction_cache: dict[tuple, float] = {}
+
+        # Cache Choice answers (label, confidence, probabilities) when enabled.
+        self._choice_cache: dict[tuple, dict] = {}
 
     # ------------------------------------------------------------------
     # Transaction history
@@ -221,7 +254,7 @@ class JevModel:
                 for i in tqdm(missing, desc=f"{self.name}-raw"):
                     response = client.system_one(
                         state=states[i],
-                        questions={"is_churn": Noul(instructions=self.prompt)},
+                        questions=self._build_questions(),
                     )
 
                     probability = float(
@@ -231,6 +264,11 @@ class JevModel:
                     self._validate_probabilities(np.array([probability]))
                     self._prediction_cache[keys[i]] = probability
 
+                    if self.include_choice:
+                        self._choice_cache[keys[i]] = self._parse_choice(
+                            response.answers["churn_class"]
+                        )
+
         return np.asarray(
             [self._prediction_cache[key] for key in keys],
             dtype=float,
@@ -239,69 +277,84 @@ class JevModel:
     def clear_prediction_cache(self):
         """Clear cached raw JEV predictions."""
         self._prediction_cache.clear()
+        self._choice_cache.clear()
+
+    def _build_questions(self) -> dict:
+        """Build the question payload for the JEV System One call."""
+        questions = {"is_churn": Noul(instructions=self.prompt)}
+
+        if self.include_choice:
+            questions["churn_class"] = Choice(
+                instructions=self.choice_prompt,
+                criteria=CHURN_CRITERIA,
+            )
+
+        return questions
+
+    @staticmethod
+    def _parse_choice(answer) -> dict:
+        """Extract a Choice answer into a plain dict."""
+        return {
+            "choice": answer.choice,
+            "confidence": float(answer.confidence),
+            "probabilities": {
+                label: float(prob)
+                for label, prob in answer.probabilities.items()
+            },
+        }
 
     # ------------------------------------------------------------------
     # Fitting (calibration + threshold)
     # ------------------------------------------------------------------
 
-    def fit(
-        self,
-        X: pd.DataFrame,
-        y,
-        users=None,
-        save_name: str = "jev_calibration.csv",
-    ):
-        """Fit calibration and/or threshold on the given labeled partition."""
-
+    def fit(self, X, y, users=None, save_name="jev_calibration.csv"):
         msnos = list(X.index if users is None else users)
-
         raw_probs = self.predict_raw(X, users=msnos)
         y_arr = self._align_labels(y, X, msnos)
-
         self._validate_labels(y_arr)
 
         self.threshold_ = self.threshold
         self.best_score_ = None
+        self.model_ = None
 
-        if self.calibrate:
-            base = LogisticRegression(
-                C=self.calibrator_c,
-                solver="lbfgs",
-                max_iter=10000,
-            )
-
-            if self.tune_threshold:
-                cv = self._effective_cv(y_arr)
-
-                if cv is None:
-                    # Too few examples of one class for stratified CV;
-                    # fall back to calibration without threshold tuning.
-                    self.model_ = base.fit(self._to_logit(raw_probs), y_arr)
-                else:
-                    tuned = TunedThresholdClassifierCV(
-                        base,
-                        scoring=make_scorer(
-                            f1_score,
-                            pos_label=self.pos_label,
-                            zero_division=0.0,
-                        ),
-                        response_method="predict_proba",
-                        cv=cv,
-                    )
-                    tuned.fit(self._to_logit(raw_probs), y_arr)
-                    self.model_ = tuned
-                    self.threshold_ = float(tuned.best_threshold_)
-                    self.best_score_ = float(tuned.best_score_)
-            else:
-                self.model_ = base.fit(self._to_logit(raw_probs), y_arr)
-        else:
-            self.model_ = None
-
+        if not self.calibrate:
             if self.tune_threshold:
                 self.threshold_ = self._manual_threshold(y_arr, raw_probs)
 
-        self._save_calibration(msnos, raw_probs, y_arr, save_name)
+            self._save_calibration(msnos, raw_probs, y_arr, save_name)
+            return self
 
+        base = LogisticRegression(
+            C=self.calibrator_c,
+            solver="lbfgs",
+            max_iter=10000,
+        )
+
+        if not self.tune_threshold:
+            self.model_ = base.fit(self._to_logit(raw_probs), y_arr)
+        else:
+            cv = self._effective_cv(y_arr)
+
+            if cv is None:
+                self.model_ = base.fit(self._to_logit(raw_probs), y_arr)
+            else:
+                tuned = TunedThresholdClassifierCV(
+                    base,
+                    scoring=make_scorer(
+                        f1_score,
+                        pos_label=self.pos_label,
+                        zero_division=0.0,
+                    ),
+                    response_method="predict_proba",
+                    cv=cv,
+                )
+                tuned.fit(self._to_logit(raw_probs), y_arr)
+
+                self.model_ = tuned
+                self.threshold_ = float(tuned.best_threshold_)
+                self.best_score_ = float(tuned.best_score_)
+
+        self._save_calibration(msnos, raw_probs, y_arr, save_name)
         return self
 
     def _effective_cv(self, y_arr: np.ndarray) -> int | None:
@@ -393,6 +446,42 @@ class JevModel:
         probs = self.predict_proba(X, users=users, save_name=save_name)
 
         return (probs >= self.threshold_).astype(int)
+
+    def predict_choice(self, X: pd.DataFrame, users=None) -> pd.DataFrame:
+        """Return the Choice answers for comparison with the Noul output.
+
+        Requires ``include_choice=True``. Returns a DataFrame with columns
+        ``choice``, ``confidence``, ``churn_prob``, and ``no_churn_prob``.
+        """
+
+        if not self.include_choice:
+            raise RuntimeError(
+                "Choice output is disabled; "
+                "construct JevModel with include_choice=True."
+            )
+
+        msnos = list(X.index if users is None else users)
+
+        # Populate the choice cache (no-op for already-cached users).
+        self.predict_raw(X, users=msnos)
+
+        rows = []
+        for msno in msnos:
+            key = self._cache_key(msno, self._build_state(msno, X.loc[msno]))
+            info = self._choice_cache[key]
+            probabilities = info["probabilities"]
+
+            rows.append(
+                {
+                    "msno": msno,
+                    "choice": info["choice"],
+                    "confidence": info["confidence"],
+                    "churn_prob": probabilities.get("churn", 0.0),
+                    "no_churn_prob": probabilities.get("no_churn", 0.0),
+                }
+            )
+
+        return pd.DataFrame(rows)
 
     # ------------------------------------------------------------------
     # Data validation and alignment
