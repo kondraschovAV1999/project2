@@ -1,10 +1,13 @@
 """Experiment suite for the churn-prediction study.
 
-Runs the matrix defined in ``src/experiments.md`` and writes flat, comparable
-results to ``data/experiments/``:
+Runs the matrix defined in ``src/experiments.md`` and writes everything needed
+for later analysis to ``data/output/experiments/``:
 
-  - ``metrics.csv``   one row per (experiment, seed, model)
-  - ``summary.csv``   mean ± std across seeds, per (experiment, model)
+  - ``metrics.csv``         one row per (experiment, seed, model)
+  - ``summary.csv``         mean ± std across seeds, per (experiment, model)
+  - ``config.json``         run metadata (cutoff, churn ratio, experiment list)
+  - ``predictions/*.csv``   one file per (experiment, seed): per-user
+                            probabilities, labels, predictions, thresholds
 
 JEV raw predictions are shared across experiments via a single cache, so each
 distinct payload is only ever sent to the API once per (seed, users).
@@ -13,8 +16,10 @@ distinct payload is only ever sent to the API once per (seed, users).
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +33,7 @@ from src.utils.eval import score_model
 from src.utils.features import aggregate, engineer_features
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT_DIR = ROOT / "data" / "experiments"
+OUTPUT_DIR = ROOT / "data" / "output" / "experiments"
 
 load_dotenv(ROOT / ".env")
 
@@ -164,6 +169,51 @@ def _row(
     }
 
 
+def _save_predictions(
+    output_dir: Path,
+    exp_id: str,
+    seed: int,
+    pred_rows: list[dict],
+) -> None:
+    """Write one per-user prediction file for a single (experiment, seed)."""
+    pred_dir = output_dir / "predictions"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+
+    df = pd.DataFrame(pred_rows)
+    df.to_csv(pred_dir / f"{exp_id}_{seed}.csv", index=False)
+
+
+def _write_config(
+    output_dir: Path,
+    experiments: list[Experiment],
+    cutoff_date: str,
+    churn_ratio: float,
+) -> None:
+    config = {
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "cutoff_date": cutoff_date,
+        "churn_ratio": churn_ratio,
+        "experiments": [
+            {
+                "id": e.id,
+                "train_size": e.train_size,
+                "test_size": e.test_size,
+                "calibrate": e.jev.calibrate,
+                "include_aggregated": e.jev.include_aggregated,
+                "include_transactions": e.jev.include_transactions,
+                "tune_threshold": e.jev.tune_threshold,
+                "include_classical": e.include_classical,
+                "seeds": list(e.seeds),
+                "description": e.description,
+            }
+            for e in experiments
+        ],
+    }
+    (output_dir / "config.json").write_text(
+        json.dumps(config, indent=2), encoding="utf-8"
+    )
+
+
 def run_experiment(
     exp: Experiment,
     seed: int,
@@ -171,13 +221,40 @@ def run_experiment(
     churn_ratio: float,
     pred_cache: dict,
     choice_cache: dict,
+    output_dir: Path | None = None,
 ) -> list[dict]:
-    """Run one experiment at one seed; return one row per model."""
+    """Run one experiment at one seed; return one metrics row per model.
+
+    Also writes per-user predictions to ``output_dir/predictions/`` when
+    ``output_dir`` is provided.
+    """
     X_train, y_train, X_test, y_test, feat_train, feat_test = _load_partition(
         exp.train_size, exp.test_size, seed, cutoff_date, churn_ratio
     )
 
-    rows = []
+    msnos = list(X_test.index)
+    y_true = y_test.values
+
+    rows: list[dict] = []
+    pred_rows: list[dict] = []
+
+    def _record(model_name, prob, threshold, train_time, test_time, raw_prob=None):
+        scores = score_model(y_true, prob, threshold=threshold)
+        rows.append(
+            _row(exp, seed, model_name, threshold, train_time, test_time, y_train, y_test, scores)
+        )
+        for i, msno in enumerate(msnos):
+            pred_rows.append(
+                {
+                    "msno": msno,
+                    "y_true": int(y_true[i]),
+                    "model": model_name,
+                    "prob": float(prob[i]),
+                    "pred": int(prob[i] >= threshold),
+                    "threshold": float(threshold),
+                    "raw_prob": float(raw_prob[i]) if raw_prob is not None else None,
+                }
+            )
 
     # --- JEV ---
     jev = _make_jev(exp.jev, pred_cache, choice_cache)
@@ -185,26 +262,20 @@ def run_experiment(
         jev.attach_transactions(pd.concat([feat_train, feat_test]))
 
     y_prob, train_time, test_time = _fit_predict(jev, X_train, y_train, X_test)
-    scores = score_model(y_test.values, y_prob, threshold=jev.threshold_)
-    rows.append(
-        _row(exp, seed, "jev", jev.threshold_, train_time, test_time, y_train, y_test, scores)
-    )
+    _record("jev", y_prob, jev.threshold_, train_time, test_time, raw_prob=jev.last_raw_probs_)
 
     # --- Classical + dummy baselines ---
     if exp.include_classical:
         for model in classical_models(random_state=seed, tune_threshold=True, cv=5):
             y_prob, train_time, test_time = _fit_predict(model, X_train, y_train, X_test)
-            scores = score_model(y_test.values, y_prob, threshold=model.threshold_)
-            rows.append(
-                _row(exp, seed, model.name, model.threshold_, train_time, test_time, y_train, y_test, scores)
-            )
+            _record(model.name, y_prob, model.threshold_, train_time, test_time)
 
         for model in dummy_models(random_state=seed):
             y_prob, train_time, test_time = _fit_predict(model, X_train, y_train, X_test)
-            scores = score_model(y_test.values, y_prob, threshold=model.threshold_)
-            rows.append(
-                _row(exp, seed, model.name, model.threshold_, train_time, test_time, y_train, y_test, scores)
-            )
+            _record(model.name, y_prob, model.threshold_, train_time, test_time)
+
+    if output_dir is not None:
+        _save_predictions(output_dir, exp.id, seed, pred_rows)
 
     return rows
 
@@ -245,6 +316,9 @@ def run_all(
     pred_cache: dict = {}
     choice_cache: dict = {}
 
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _write_config(output_dir, experiments, cutoff_date, churn_ratio)
+
     rows: list[dict] = []
     for exp in experiments:
         for seed in exp.seeds:
@@ -257,14 +331,16 @@ def run_all(
                     churn_ratio,
                     pred_cache,
                     choice_cache,
+                    output_dir,
                 )
             )
+
+        # Incremental write so completed experiments survive a crash.
+        pd.DataFrame(rows).to_csv(output_dir / "metrics.csv", index=False)
 
     metrics = pd.DataFrame(rows)
     summary = _summarize(metrics)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    metrics.to_csv(output_dir / "metrics.csv", index=False)
     summary.to_csv(output_dir / "summary.csv", index=False)
 
     return metrics, summary

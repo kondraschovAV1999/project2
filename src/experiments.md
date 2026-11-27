@@ -94,10 +94,16 @@ JEV prediction cache is cold (those users are seen for the first time).
 
 ## Output
 
-`data/experiments/`:
+`data/output/experiments/`:
 
 - `metrics.csv` — one row per (experiment, seed, model)
 - `summary.csv` — mean ± std across seeds, per (experiment, model)
+- `config.json` — run metadata (cutoff, churn ratio, experiment list)
+- `predictions/{exp}_{seed}.csv` — per-user rows (`msno`, `y_true`, `model`,
+  `prob`, `pred`, `threshold`, and JEV `raw_prob` before calibration)
+
+`metrics.csv` is rewritten after each experiment completes, so a mid-run crash
+keeps the results of every finished experiment.
 
 ## Running
 
