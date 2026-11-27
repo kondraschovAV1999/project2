@@ -114,7 +114,7 @@ def run(
     if with_classical:
         models.extend(classical_models(random_state=seed))
     if with_jev:
-        models.append(JevModel(include_transactions=False, calibrate=False, include_choice=True))
+        models.append(JevModel(include_transactions=False, calibrate=False, include_choice=False))
 
     scores = {}
     probas = {}
@@ -135,8 +135,8 @@ def run(
             model.fit(X_train, y_train)
             y_prob = model.predict_proba(X_test)
             probas[model.name] = np.asarray(y_prob, dtype=float)
-            scores[model.name] = score_model(y_test.values, y_prob, threshold=threshold)
-            thresholds[model.name] = threshold
+            scores[model.name] = score_model(y_test.values, y_prob, threshold=model.threshold_)
+            thresholds[model.name] = model.threshold_
         if verbose:
             print(f"{model.name}: {scores[model.name]}")
 

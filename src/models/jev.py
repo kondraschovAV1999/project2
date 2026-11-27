@@ -4,13 +4,14 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import f1_score, make_scorer, precision_recall_curve
 from sklearn.model_selection import TunedThresholdClassifierCV
 from tqdm import tqdm
 from typesafe_sdk import Choice, Noul, TypeSafeClient
 
-from src.utils.features import FEATURES
+from src.utils.features import AGG_FEATURES, USER_FEATURES
+from src.utils.threshold import make_f1_scorer, tune_threshold_cv
 
 TASK_PROMPT = """
 Your job is to forecast if a user WILL NOT make a new service subscription transaction
@@ -18,11 +19,17 @@ within 30 days after the current membership expiration date (i.e., whether the u
 """.strip()
 
 
-CONTEXT_PROMPT = """
-You will be given a JSON object of aggregated features describing a user's subscription
-history and listening activity up to a cutoff date:
+USER_CONTEXT = """
+You will be given information about the user:
 
 - registration_duration: days between registration and membership expiration (-1 if unknown).
+""".strip()
+
+
+AGG_CONTEXT = """
+You will be given aggregated features describing the user's subscription history and
+listening activity up to a cutoff date:
+
 - total_transactions: number of subscription transactions the user has made.
 - cancel_count: number of those transactions that were canceled.
 - cancel_rate: fraction of transactions canceled (cancellation does NOT imply churn).
@@ -41,9 +48,6 @@ history and listening activity up to a cutoff date:
 - song_completion_ratio: fraction of songs played to over 98.5% of their length.
 - song_skip_ratio: fraction of songs played to under 25% of their length.
 """.strip()
-
-
-AGG_PROMPT = TASK_PROMPT + "\n\n" + CONTEXT_PROMPT
 
 
 TX_PROMPT = """
@@ -91,23 +95,30 @@ TRANSACTION_FIELDS = (
 )
 
 
-def _default_prompt(include_transactions: bool) -> str:
+def _build_prompt(task: str, include_aggregated: bool, include_transactions: bool) -> str:
+    """Assemble a prompt from its task instruction and the included sections."""
+    parts = [task, USER_CONTEXT]
+
+    if include_aggregated:
+        parts.append(AGG_CONTEXT)
     if include_transactions:
-        return AGG_PROMPT + "\n\n" + TX_PROMPT
-    return AGG_PROMPT
+        parts.append(TX_PROMPT)
+
+    return "\n\n".join(parts)
 
 
-def _default_choice_prompt(include_transactions: bool) -> str:
+def _default_prompt(include_aggregated: bool, include_transactions: bool) -> str:
+    return _build_prompt(TASK_PROMPT, include_aggregated, include_transactions)
+
+
+def _default_choice_prompt(include_aggregated: bool, include_transactions: bool) -> str:
     """Choice instructions: parameter descriptions only (no output task).
 
     The churn/no-churn definitions live in ``CHURN_CRITERIA``, so the choice
     instructions drop the ``TASK_PROMPT`` sentence that tells the model what
     to produce.
     """
-    prompt = CHOICE_INSTRUCTION + "\n\n" + CONTEXT_PROMPT
-    if include_transactions:
-        prompt += "\n\n" + TX_PROMPT
-    return prompt
+    return _build_prompt(CHOICE_INSTRUCTION, include_aggregated, include_transactions)
 
 
 def _scalar(value: Any) -> Any:
@@ -117,14 +128,45 @@ def _scalar(value: Any) -> Any:
     return value
 
 
+class FixedProbaClassifier(ClassifierMixin, BaseEstimator):
+    """A clonable no-op estimator that returns fixed probabilities.
+
+    Used with ``TunedThresholdClassifierCV(cv="prefit")`` to tune a decision
+    threshold over already-computed probabilities (e.g. raw JEV scores)
+    without refitting a model.
+    """
+
+    def __init__(self, probabilities: np.ndarray):
+        self.probabilities = np.asarray(probabilities, dtype=float)
+        self.classes_ = np.array([0, 1])
+
+    def fit(self, X, y):
+        return self
+
+    def predict_proba(self, X):
+        if len(X) != len(self.probabilities):
+            raise ValueError(
+                "FixedProbaClassifier expects one row per fixed probability."
+            )
+        return np.column_stack([1.0 - self.probabilities, self.probabilities])
+
+    def predict(self, X):
+        return (self.probabilities >= 0.5).astype(int)
+
+
 class JevModel:
     """JEV churn classifier with optional calibration and threshold tuning.
 
     Calibration (Platt scaling) and threshold optimization are independent:
       - ``calibrate``: apply Platt scaling to raw JEV probabilities.
-      - ``tune_threshold``: search for the decision threshold via CV
-        (or a manual strategy when calibration is disabled).
+      - ``tune_threshold``: search for the decision threshold via
+        ``TunedThresholdClassifierCV``.
       - ``threshold``: used directly when ``tune_threshold`` is False.
+
+    Payload is assembled from three optional sections:
+      - ``user_info`` (always sent): ``registration_duration``.
+      - ``aggregated`` (``include_aggregated``): aggregate transaction features.
+      - ``transactions`` (``include_transactions``): raw transaction history.
 
     Typical usage:
         model = JevModel(calibrate=True, tune_threshold=True)
@@ -143,26 +185,34 @@ class JevModel:
         tune_threshold: bool = True,
         threshold: float = 0.5,
         calibrator_c: float = 1.0,
-        threshold_strategy: str = "f1",
         cv: int = 5,
+        seed: int = 42,
         pos_label: int = 1,
+        include_aggregated: bool = True,
         include_transactions: bool = False,
         include_choice: bool = False,
         output_dir: str | Path | None = None,
+        prediction_cache: dict | None = None,
+        choice_cache: dict | None = None,
     ):
         self.model = model
+        self.include_aggregated = include_aggregated
         self.include_transactions = include_transactions
         self.include_choice = include_choice
         self.prompt = (
-            prompt if prompt is not None else _default_prompt(include_transactions)
+            prompt
+            if prompt is not None
+            else _default_prompt(include_aggregated, include_transactions)
         )
-        self.choice_prompt = _default_choice_prompt(include_transactions)
+        self.choice_prompt = _default_choice_prompt(
+            include_aggregated, include_transactions
+        )
         self.calibrate = calibrate
         self.tune_threshold = tune_threshold
         self.threshold = threshold
         self.calibrator_c = calibrator_c
-        self.threshold_strategy = threshold_strategy
         self.cv = cv
+        self.seed = seed
         self.pos_label = pos_label
 
         self.output_dir = Path(output_dir) if output_dir is not None else None
@@ -183,11 +233,14 @@ class JevModel:
         self.last_raw_probs_: np.ndarray | None = None
         self.last_cal_probs_: np.ndarray | None = None
 
-        # Cache raw JEV predictions to avoid repeated API calls.
-        self._prediction_cache: dict[tuple, float] = {}
-
-        # Cache Choice answers (label, confidence, probabilities) when enabled.
-        self._choice_cache: dict[tuple, dict] = {}
+        # Caches. Shared caches may be injected so that multiple JevModel
+        # instances (e.g. across experiments) reuse raw predictions.
+        self._prediction_cache: dict[tuple, float] = (
+            prediction_cache if prediction_cache is not None else {}
+        )
+        self._choice_cache: dict[tuple, dict] = (
+            choice_cache if choice_cache is not None else {}
+        )
 
     # ------------------------------------------------------------------
     # Transaction history
@@ -319,7 +372,7 @@ class JevModel:
 
         if not self.calibrate:
             if self.tune_threshold:
-                self.threshold_ = self._manual_threshold(y_arr, raw_probs)
+                self._tune_threshold_on_fixed_probs(raw_probs, y_arr)
 
             self._save_calibration(msnos, raw_probs, y_arr, save_name)
             return self
@@ -333,23 +386,18 @@ class JevModel:
         if not self.tune_threshold:
             self.model_ = base.fit(self._to_logit(raw_probs), y_arr)
         else:
-            cv = self._effective_cv(y_arr)
+            tuned = tune_threshold_cv(
+                base,
+                self._to_logit(raw_probs),
+                y_arr,
+                self.cv,
+                self.seed,
+                self.pos_label,
+            )
 
-            if cv is None:
+            if tuned is None:
                 self.model_ = base.fit(self._to_logit(raw_probs), y_arr)
             else:
-                tuned = TunedThresholdClassifierCV(
-                    base,
-                    scoring=make_scorer(
-                        f1_score,
-                        pos_label=self.pos_label,
-                        zero_division=0.0,
-                    ),
-                    response_method="predict_proba",
-                    cv=cv,
-                )
-                tuned.fit(self._to_logit(raw_probs), y_arr)
-
                 self.model_ = tuned
                 self.threshold_ = float(tuned.best_threshold_)
                 self.best_score_ = float(tuned.best_score_)
@@ -357,44 +405,34 @@ class JevModel:
         self._save_calibration(msnos, raw_probs, y_arr, save_name)
         return self
 
-    def _effective_cv(self, y_arr: np.ndarray) -> int | None:
-        """Return a usable number of stratified CV folds, or None if CV is
-        impossible with the given class distribution."""
-        n_pos = int(np.sum(y_arr == 1))
-        n_neg = int(np.sum(y_arr == 0))
+    def _tune_threshold_on_fixed_probs(
+        self,
+        raw_probs: np.ndarray,
+        y_arr: np.ndarray,
+    ):
+        """Tune a threshold over fixed (uncalibrated) probabilities.
 
-        if n_pos < 2 or n_neg < 2:
-            return None
-
-        return max(2, min(self.cv, n_pos, n_neg))
-
-    def _manual_threshold(self, y_true: np.ndarray, probs: np.ndarray) -> float:
-        """Find the decision threshold via a simple, non-CV strategy."""
-
-        if self.threshold_strategy == "fixed":
-            return self.threshold
-
-        if self.threshold_strategy == "prevalence":
-            return float(np.mean(y_true))
-
-        if self.threshold_strategy == "f1":
-            precision, recall, thresholds = precision_recall_curve(
-                y_true, probs
-            )
-
-            if len(thresholds) == 0:
-                return self.threshold
-
-            f1 = (
-                2 * precision[:-1] * recall[:-1]
-                / np.maximum(precision[:-1] + recall[:-1], 1e-12)
-            )
-
-            return float(thresholds[np.argmax(f1)])
-
-        raise ValueError(
-            f"Unknown threshold_strategy: {self.threshold_strategy}"
+        Uses ``TunedThresholdClassifierCV(cv="prefit")`` so the threshold is
+        selected with the same API and scorer as every other model, but no
+        model is refit (the probabilities are already fixed).
+        """
+        fixed = FixedProbaClassifier(raw_probs)
+        tuned = TunedThresholdClassifierCV(
+            fixed,
+            scoring=make_f1_scorer(self.pos_label),
+            response_method="predict_proba",
+            cv="prefit",
+            refit=False,
         )
+        try:
+            tuned.fit(raw_probs.reshape(-1, 1), y_arr)
+        except ValueError as exc:
+            if "constant predictions" not in str(exc):
+                raise
+            return
+
+        self.threshold_ = float(tuned.best_threshold_)
+        self.best_score_ = float(tuned.best_score_)
 
     # ------------------------------------------------------------------
     # Prediction
@@ -562,7 +600,14 @@ class JevModel:
 
     def _build_state(self, msno, row: pd.Series) -> dict:
         """Build the JSON payload sent to JEV for a single user."""
-        state = {"aggregated": {name: _scalar(row[name]) for name in FEATURES}}
+        state = {
+            "user_info": {name: _scalar(row[name]) for name in USER_FEATURES}
+        }
+
+        if self.include_aggregated:
+            state["aggregated"] = {
+                name: _scalar(row[name]) for name in AGG_FEATURES
+            }
 
         if self.include_transactions:
             state["transactions"] = self._transactions.get(msno, [])
