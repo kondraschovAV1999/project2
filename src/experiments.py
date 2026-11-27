@@ -1,0 +1,307 @@
+"""Experiment suite for the churn-prediction study.
+
+Runs the matrix defined in ``src/experiments.md`` and writes flat, comparable
+results to ``data/experiments/``:
+
+  - ``metrics.csv``   one row per (experiment, seed, model)
+  - ``summary.csv``   mean ± std across seeds, per (experiment, model)
+
+JEV raw predictions are shared across experiments via a single cache, so each
+distinct payload is only ever sent to the API once per (seed, users).
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from dotenv import load_dotenv
+
+from src.models.classical import classical_models, dummy_models
+from src.models.jev import JevModel
+from src.utils.data import DEFAULT_CHURN_RATIO, load, sample_splits
+from src.utils.eval import score_model
+from src.utils.features import aggregate, engineer_features
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT_DIR = ROOT / "data" / "experiments"
+
+load_dotenv(ROOT / ".env")
+
+
+@dataclass(frozen=True)
+class JevSpec:
+    """JEV configuration for one experiment."""
+
+    calibrate: bool = True
+    include_aggregated: bool = True
+    include_transactions: bool = False
+    include_choice: bool = False
+    tune_threshold: bool = True
+
+
+@dataclass(frozen=True)
+class Experiment:
+    id: str
+    train_size: int
+    test_size: int
+    jev: JevSpec
+    seeds: tuple[int, ...]
+    include_classical: bool = False
+    description: str = ""
+
+
+SMALL_SEEDS = (0, 1, 2, 3, 4)
+LARGE_SEEDS = (42,)
+
+
+def _exp(exp_id, train, test, jev, seeds, include_classical=False, desc=""):
+    return Experiment(exp_id, train, test, jev, seeds, include_classical, desc)
+
+
+EXPERIMENTS: list[Experiment] = [
+    # --- JEV ablations (calibration / transactions / threshold) ---
+    _exp("1a", 100, 200, JevSpec(calibrate=False, tune_threshold=False), SMALL_SEEDS, desc="baseline"),
+    _exp("1b", 100, 200, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, desc="threshold effect"),
+    _exp("2a", 100, 200, JevSpec(calibrate=True, tune_threshold=False), SMALL_SEEDS, desc="calibration effect"),
+    _exp("2b", 100, 200, JevSpec(calibrate=True, tune_threshold=True), SMALL_SEEDS),
+    _exp("3a", 100, 200, JevSpec(calibrate=False, include_transactions=True, tune_threshold=False), SMALL_SEEDS, desc="transaction effect"),
+    _exp("3b", 100, 200, JevSpec(calibrate=False, include_transactions=True, tune_threshold=True), SMALL_SEEDS),
+    _exp("4a", 100, 200, JevSpec(calibrate=False, include_aggregated=False, include_transactions=True, tune_threshold=False), SMALL_SEEDS, desc="aggregation effect"),
+    _exp("4b", 100, 200, JevSpec(calibrate=False, include_aggregated=False, include_transactions=True, tune_threshold=True), SMALL_SEEDS),
+    _exp("5a", 100, 200, JevSpec(calibrate=True, include_transactions=True, tune_threshold=False), SMALL_SEEDS, desc="combined"),
+    _exp("5b", 100, 200, JevSpec(calibrate=True, include_transactions=True, tune_threshold=True), SMALL_SEEDS),
+    # --- Size / ML-comparison (JEV vs classical vs dummy) ---
+    _exp("6", 50, 200, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 50"),
+    _exp("7", 100, 400, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 100"),
+    _exp("8", 200, 400, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 200"),
+    _exp("9", 500, 1000, JevSpec(calibrate=False, tune_threshold=True), LARGE_SEEDS, include_classical=True, desc="size 500"),
+    _exp("10", 1000, 2000, JevSpec(calibrate=False, tune_threshold=True), LARGE_SEEDS, include_classical=True, desc="size 1000"),
+]
+
+
+def _load_partition(train_size, test_size, seed, cutoff_date, churn_ratio):
+    train_df, test_df = sample_splits(train_size, test_size, seed, churn_ratio)
+
+    feat_train = engineer_features(
+        load(train_df["msno"].tolist(), cutoff_date), cutoff_date
+    )
+    feat_test = engineer_features(
+        load(test_df["msno"].tolist(), cutoff_date), cutoff_date
+    )
+
+    X_train = aggregate(feat_train)
+    X_test = aggregate(feat_test)
+
+    y_train = train_df.set_index("msno")["is_churn"].reindex(X_train.index)
+    y_test = test_df.set_index("msno")["is_churn"].reindex(X_test.index)
+
+    return X_train, y_train, X_test, y_test, feat_train, feat_test
+
+
+def _fit_predict(model, X_train, y_train, X_test):
+    """Fit and predict, returning (probs, train_time_s, test_time_s)."""
+    t0 = time.perf_counter()
+    model.fit(X_train, y_train)
+    train_time = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    y_prob = model.predict_proba(X_test)
+    test_time = time.perf_counter() - t0
+
+    return np.asarray(y_prob, dtype=float), train_time, test_time
+
+
+def _make_jev(jev: JevSpec, pred_cache: dict, choice_cache: dict) -> JevModel:
+    return JevModel(
+        calibrate=jev.calibrate,
+        tune_threshold=jev.tune_threshold,
+        include_aggregated=jev.include_aggregated,
+        include_transactions=jev.include_transactions,
+        include_choice=jev.include_choice,
+        prediction_cache=pred_cache,
+        choice_cache=choice_cache,
+    )
+
+
+def _row(
+    exp: Experiment,
+    seed: int,
+    model_name: str,
+    model_threshold: float,
+    train_time: float,
+    test_time: float,
+    y_train,
+    y_test,
+    scores: dict,
+) -> dict:
+    n_train = len(y_train)
+    n_test = len(y_test)
+
+    return {
+        "experiment": exp.id,
+        "seed": seed,
+        "model": model_name,
+        "description": exp.description,
+        "train_size": n_train,
+        "test_size": n_test,
+        "n_train_churn": int(y_train.sum()),
+        "n_test_churn": int(y_test.sum()),
+        "calibrate": exp.jev.calibrate if model_name == "jev" else None,
+        "include_aggregated": exp.jev.include_aggregated if model_name == "jev" else None,
+        "include_transactions": exp.jev.include_transactions if model_name == "jev" else None,
+        "tune_threshold": exp.jev.tune_threshold if model_name == "jev" else None,
+        "threshold": model_threshold,
+        "train_time_s": train_time,
+        "test_time_s": test_time,
+        "train_time_per_point_s": train_time / max(1, n_train),
+        "test_time_per_point_s": test_time / max(1, n_test),
+        **scores,
+    }
+
+
+def run_experiment(
+    exp: Experiment,
+    seed: int,
+    cutoff_date: str,
+    churn_ratio: float,
+    pred_cache: dict,
+    choice_cache: dict,
+) -> list[dict]:
+    """Run one experiment at one seed; return one row per model."""
+    X_train, y_train, X_test, y_test, feat_train, feat_test = _load_partition(
+        exp.train_size, exp.test_size, seed, cutoff_date, churn_ratio
+    )
+
+    rows = []
+
+    # --- JEV ---
+    jev = _make_jev(exp.jev, pred_cache, choice_cache)
+    if exp.jev.include_transactions:
+        jev.attach_transactions(pd.concat([feat_train, feat_test]))
+
+    y_prob, train_time, test_time = _fit_predict(jev, X_train, y_train, X_test)
+    scores = score_model(y_test.values, y_prob, threshold=jev.threshold_)
+    rows.append(
+        _row(exp, seed, "jev", jev.threshold_, train_time, test_time, y_train, y_test, scores)
+    )
+
+    # --- Classical + dummy baselines ---
+    if exp.include_classical:
+        for model in classical_models(random_state=seed, tune_threshold=True, cv=5):
+            y_prob, train_time, test_time = _fit_predict(model, X_train, y_train, X_test)
+            scores = score_model(y_test.values, y_prob, threshold=model.threshold_)
+            rows.append(
+                _row(exp, seed, model.name, model.threshold_, train_time, test_time, y_train, y_test, scores)
+            )
+
+        for model in dummy_models(random_state=seed):
+            y_prob, train_time, test_time = _fit_predict(model, X_train, y_train, X_test)
+            scores = score_model(y_test.values, y_prob, threshold=model.threshold_)
+            rows.append(
+                _row(exp, seed, model.name, model.threshold_, train_time, test_time, y_train, y_test, scores)
+            )
+
+    return rows
+
+
+def _summarize(metrics: pd.DataFrame) -> pd.DataFrame:
+    """Mean and std across seeds, per (experiment, model)."""
+    value_cols = [
+        "threshold",
+        "log_loss",
+        "roc_auc",
+        "pr_auc",
+        "accuracy",
+        "balanced_accuracy",
+        "precision",
+        "recall",
+        "f1",
+        "train_time_per_point_s",
+        "test_time_per_point_s",
+    ]
+    group_cols = ["experiment", "model", "train_size", "test_size", "description"]
+
+    grouped = metrics.groupby(group_cols, dropna=False)
+    mean = grouped[value_cols].mean().add_suffix("_mean")
+    std = grouped[value_cols].std().add_suffix("_std")
+
+    return pd.concat([mean, std], axis=1).reset_index()
+
+
+def run_all(
+    cutoff_date: str = "2017-01-31",
+    churn_ratio: float = DEFAULT_CHURN_RATIO,
+    experiments: list[Experiment] | None = None,
+    output_dir: Path = OUTPUT_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    experiments = experiments if experiments is not None else EXPERIMENTS
+
+    # Shared caches so raw JEV predictions are computed once per payload/user.
+    pred_cache: dict = {}
+    choice_cache: dict = {}
+
+    rows: list[dict] = []
+    for exp in experiments:
+        for seed in exp.seeds:
+            print(f"[{exp.id}] seed={seed} (train={exp.train_size}, test={exp.test_size})")
+            rows.extend(
+                run_experiment(
+                    exp,
+                    seed,
+                    cutoff_date,
+                    churn_ratio,
+                    pred_cache,
+                    choice_cache,
+                )
+            )
+
+    metrics = pd.DataFrame(rows)
+    summary = _summarize(metrics)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    metrics.to_csv(output_dir / "metrics.csv", index=False)
+    summary.to_csv(output_dir / "summary.csv", index=False)
+
+    return metrics, summary
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the churn experiment suite.")
+    parser.add_argument("--ids", default=None, help="Comma-separated experiment ids to run (e.g. 1a,2b).")
+    parser.add_argument("--list", action="store_true", help="List experiments and exit.")
+    parser.add_argument("--cutoff", default="2017-01-31")
+    parser.add_argument("--churn-ratio", type=float, default=DEFAULT_CHURN_RATIO)
+    args = parser.parse_args()
+
+    experiments = EXPERIMENTS
+
+    if args.list:
+        for exp in experiments:
+            print(f"{exp.id:>4}  train={exp.train_size:<4} test={exp.test_size:<4} "
+                  f"cal={int(exp.jev.calibrate)} agg={int(exp.jev.include_aggregated)} "
+                  f"tx={int(exp.jev.include_transactions)} tune={int(exp.jev.tune_threshold)} "
+                  f"classical={int(exp.include_classical)} seeds={exp.seeds}  {exp.description}")
+        return
+
+    if args.ids:
+        wanted = {s.strip() for s in args.ids.split(",")}
+        experiments = [e for e in experiments if e.id in wanted]
+        if not experiments:
+            raise SystemExit(f"No experiments matched: {args.ids}")
+
+    metrics, _summary = run_all(
+        cutoff_date=args.cutoff,
+        churn_ratio=args.churn_ratio,
+        experiments=experiments,
+    )
+    print(metrics.to_string(index=False))
+    print(f"\nSaved to {OUTPUT_DIR}")
+
+
+if __name__ == "__main__":
+    main()

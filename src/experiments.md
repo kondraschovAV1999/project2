@@ -1,0 +1,118 @@
+# Experiments
+
+Churn-prediction experiment suite. Run via `python -m src.experiments`.
+
+## Design principles
+
+- **Same seed everywhere**: one `seed` threads through data sampling, model
+  initialization, and threshold-tuning CV.
+- **Unified threshold tuning**: every model (JEV and classical) tunes its
+  decision threshold the same way — `TunedThresholdClassifierCV` with
+  `scoring=f1`, `pos_label=1`, `zero_division=0`. When tuning is disabled, the
+  threshold is fixed at `0.5`.
+- **Threshold tuning is an ablation dimension** on the JEV experiments
+  (`a` = off / `b` = on). Size experiments always tune.
+- **No JEV-vs-ML comparison at tiny sizes**: Experiments 1–5 are JEV-only
+  ablations. Classical + dummy baselines enter only in the size experiments
+  (6–10), where training sets are large enough for a fair comparison.
+
+## JEV payload
+
+JEV is always sent three possible sections, assembled from flags:
+
+| flag | section | contents |
+|---|---|---|
+| always | `user_info` | `registration_duration` |
+| `include_aggregated=True` | `aggregated` | 17 aggregate transaction features |
+| `include_transactions=True` | `transactions` | raw chronological transaction list |
+
+This lets us isolate: aggregated-only, transactions-only, or both.
+
+## Baselines
+
+- `dummy_prior` — `DummyClassifier(strategy="prior")`: prevalence floor
+  (log loss ≈ 0.227 at 6% churn, AUC 0.5).
+- `dummy_uniform` — `DummyClassifier(strategy="uniform")`: uninformed 50/50
+  (log loss 0.693, AUC 0.5).
+
+Deterministic; threshold tuning disabled (meaningless for constant outputs).
+
+## Seed policy
+
+- `train_size ≤ 200` → 5 seeds `(0, 1, 2, 3, 4)`, report mean ± std.
+- `train_size ≥ 500` → 1 seed `(42,)` (variance is small, and JEV API calls at
+  n=1000 are expensive).
+
+## Experiment matrix
+
+### JEV ablations (JEV only) — train=100, test=200
+
+| id | calibration | transactions | aggregated | threshold | purpose |
+|---|---|---|---|---|---|
+| 1a | off | — | on | off (0.5) | baseline |
+| 1b | off | — | on | on | threshold effect |
+| 2a | on | — | on | off | calibration effect (vs 1a) |
+| 2b | on | — | on | on | |
+| 3a | off | on | on | off | transaction effect (vs 1a) |
+| 3b | off | on | on | on | |
+| 4a | off | on | **off** | off | aggregation effect (vs 3a) |
+| 4b | off | on | **off** | on | |
+| 5a | on | on | on | off | combined (vs 3a, 2a) |
+| 5b | on | on | on | on | |
+
+### Size / ML comparison — JEV + 5 classical + 2 dummy, no calibration, no transactions, threshold on
+
+| id | train | test | seeds |
+|---|---|---|---|
+| 6 | 50 | 200 | 5 |
+| 7 | 100 | 400 | 5 |
+| 8 | 200 | 400 | 5 |
+| 9 | 500 | 1000 | 1 |
+| 10 | 1000 | 2000 | 1 |
+
+## Metrics
+
+Per (experiment, seed, model):
+
+- `log_loss`, `roc_auc`, `pr_auc` (probability / ranking)
+- `accuracy`, `balanced_accuracy`, `precision`, `recall`, `f1` (at tuned/fixed threshold)
+- `threshold` (the threshold actually used)
+
+`pr_auc` is the headline ranking metric at 6% churn (ROC-AUC is optimistic on
+heavy imbalance).
+
+## Timing
+
+Every run records `train_time_s` and `test_time_s`, plus per-data-point cost:
+
+- `train_time_per_point_s = train_time_s / n_train`
+- `test_time_per_point_s = test_time_s / n_test`
+
+For JEV these are dominated by API latency; for ML models by CPU. The honest
+JEV-vs-ML timing comparison is Experiment 10 (train=1000, test=2000), where the
+JEV prediction cache is cold (those users are seen for the first time).
+
+## Output
+
+`data/experiments/`:
+
+- `metrics.csv` — one row per (experiment, seed, model)
+- `summary.csv` — mean ± std across seeds, per (experiment, model)
+
+## Running
+
+```bash
+python -m src.experiments --list
+python -m src.experiments                     # run all
+python -m src.experiments --ids 1a,2b         # run a subset
+python -m src.experiments --ids 10            # largest (timing comparison)
+```
+
+## Caveats
+
+- Threshold tuning on `train=50` (~3 churn) is near-noise; treat F1-at-threshold
+  at small sizes as unstable, rely on `pr_auc`.
+- Calibration (Exp 2, 5) fits Platt on ~6 positive examples — expect small,
+  noisy effects.
+- Experiments 3–5 compare payloads **and** prompts (the prompt gains a
+  transactions section); acknowledge this when interpreting.
