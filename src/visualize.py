@@ -36,6 +36,13 @@ ABLATION_LABELS = {
     "4": "no aggreg.",
     "5": "no transact.",
 }
+ISOLATION_IDS = ["11", "12", "13", "14"]
+ISOLATION_LABELS = {
+    "11": "only calib.",
+    "12": "only threshold",
+    "13": "only aggreg.",
+    "14": "only transact.",
+}
 SIZE_IDS = ["6", "7", "8", "9", "10"]
 CLASSICAL_NAMES = [
     "logistic_regression",
@@ -64,10 +71,6 @@ plt.rcParams.update({
 })
 
 
-def _ablation_sort_key(exp_id: str) -> int:
-    return int(exp_id)
-
-
 def _mean_std(df: pd.DataFrame, by: list[str], value: str) -> pd.DataFrame:
     return (
         df.groupby(by)[value]
@@ -83,17 +86,25 @@ def _best_classical(metrics: pd.DataFrame, metric: str) -> str:
     return str(classical.groupby("model")[metric].mean().idxmax())
 
 
-def _jev_ablation_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | None:
-    ab = metrics[
-        (metrics["model"] == "jev") & (metrics["experiment"].isin(ABLATION_IDS))
-        ].copy()
-    if ab.empty:
+def _single_series_chart(
+    metrics: pd.DataFrame,
+    ids: list[str],
+    labels: dict[str, str],
+    metric: str,
+    filename: str,
+    out_dir: Path,
+) -> Path | None:
+    """Bar chart of a single model's mean metric across a set of experiments."""
+    sub = metrics[
+        (metrics["model"] == "jev") & (metrics["experiment"].isin(ids))
+    ].copy()
+    if sub.empty:
         return None
 
-    ab["_order"] = ab["experiment"].map(_ablation_sort_key)
-    ab = ab.sort_values("_order")
+    sub["_order"] = sub["experiment"].astype(int)
+    sub = sub.sort_values("_order")
 
-    stats = _mean_std(ab, ["experiment"], metric)
+    stats = _mean_std(sub, ["experiment"], metric)
 
     x = np.arange(len(stats))
     fig, ax = plt.subplots(figsize=FIG_SIZE)
@@ -105,17 +116,28 @@ def _jev_ablation_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Pa
         color="#4c72b0",
     )
     ax.set_xticks(x)
-    ax.set_xticklabels([ABLATION_LABELS[e] for e in stats["experiment"]], rotation=45, ha="right")
-    # ax.set_xlabel("Experiment")
-    # ax.set_ylabel(metric.replace("_", " ").title())
-    # ax.set_title(f"JEV ablations (train=100, test=200) — {metric}")
+    ax.set_xticklabels([labels[e] for e in stats["experiment"]], rotation=45, ha="right")
     ax.set_ylim(bottom=0)
     fig.tight_layout()
 
-    out = out_dir / f"jev_ablations_{metric}.png"
+    out = out_dir / filename
     fig.savefig(out, dpi=150)
     plt.close(fig)
     return out
+
+
+def _jev_ablation_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | None:
+    return _single_series_chart(
+        metrics, ABLATION_IDS, ABLATION_LABELS, metric,
+        f"jev_ablations_{metric}.png", out_dir,
+    )
+
+
+def _isolation_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | None:
+    return _single_series_chart(
+        metrics, ISOLATION_IDS, ISOLATION_LABELS, metric,
+        f"component_isolation_{metric}.png", out_dir,
+    )
 
 
 def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | None:
@@ -184,6 +206,7 @@ def make_charts(
             raise SystemExit(f"Metric {metric!r} not in metrics.csv. Columns: {list(metrics.columns)}")
         for result in (
             _jev_ablation_chart(metrics, metric, out_dir),
+            _isolation_chart(metrics, metric, out_dir),
             _size_chart(metrics, metric, out_dir),
         ):
             if result is not None:

@@ -82,6 +82,11 @@ EXPERIMENTS: list[Experiment] = [
     _exp("8", 200, 400, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 200"),
     _exp("9", 500, 1000, JevSpec(calibrate=False, tune_threshold=True), LARGE_SEEDS, include_classical=True, desc="size 500"),
     _exp("10", 1000, 2000, JevSpec(calibrate=False, tune_threshold=True), LARGE_SEEDS, include_classical=True, desc="size 1000"),
+    # --- Component isolation: only one component active (separate from ablation) ---
+    _exp("11", 100, 200, JevSpec(calibrate=True, tune_threshold=False, include_aggregated=False, include_transactions=False), SMALL_SEEDS, desc="only calibration"),
+    _exp("12", 100, 200, JevSpec(calibrate=False, tune_threshold=True, include_aggregated=False, include_transactions=False), SMALL_SEEDS, desc="only threshold tuning"),
+    _exp("13", 100, 200, JevSpec(calibrate=False, tune_threshold=False, include_aggregated=True, include_transactions=False), SMALL_SEEDS, desc="only aggregation"),
+    _exp("14", 100, 200, JevSpec(calibrate=False, tune_threshold=False, include_aggregated=False, include_transactions=True), SMALL_SEEDS, desc="only transactions"),
 ]
 
 

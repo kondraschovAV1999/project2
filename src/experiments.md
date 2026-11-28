@@ -66,6 +66,18 @@ Deterministic; threshold tuning disabled (meaningless for constant outputs).
 | 9 | 500 | 1000 | 1 |
 | 10 | 1000 | 2000 | 1 |
 
+### Component isolation (JEV only) — train=100, test=200, only one component active
+
+Separate from the ablation study; used to explore each component's individual
+contribution. `user_info` is always sent.
+
+| id | calibration | threshold tuning | aggregation | transactions | active |
+|---|---|---|---|---|---|
+| 11 | **on** | off | off | off | calibration |
+| 12 | off | **on** | off | off | threshold tuning |
+| 13 | off | off | **on** | off | aggregation |
+| 14 | off | off | off | **on** | transactions |
+
 ## Metrics
 
 Per (experiment, seed, model):
@@ -120,6 +132,8 @@ python -m src.visualize --metrics f1,log_loss
 Writes to `data/output/experiments/charts/`:
 
 - `jev_ablations_{metric}.png` — experiments 1–5 (JEV only), x = disabled
+  component, error bars = std
+- `component_isolation_{metric}.png` — experiments 11–14 (JEV only), x = active
   component, error bars = std
 - `size_{metric}.png` — experiments 6–10 (x = training size), JEV vs best
   classical model; error bars only where multiple seeds ran (6–8)
