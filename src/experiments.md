@@ -56,7 +56,10 @@ Deterministic; threshold tuning disabled (meaningless for constant outputs).
 | 4 | on | on | **off** | on | aggregation |
 | 5 | on | on | on | **off** | transactions |
 
-### Size / ML comparison — JEV + 5 classical + 2 dummy, no calibration, no transactions, threshold on
+### Size / ML comparison — JEV + 5 classical + 2 dummy, threshold on
+
+JEV variant is configurable via `--size-jev` (default: *fair* = aggregation +
+threshold, no calibration, no transactions).
 
 | id | train | test | seeds |
 |---|---|---|---|
@@ -117,10 +120,22 @@ keeps the results of every finished experiment.
 
 ```bash
 python -m src.experiments --list
-python -m src.experiments                     # run all
+python -m src.experiments                     # run all (fair JEV in size exp)
 python -m src.experiments --ids 1,2           # run a subset
 python -m src.experiments --ids 10            # largest (timing comparison)
 ```
+
+Size experiments use a configurable JEV variant. Default is the *fair* config
+(`aggregation,threshold` — no calibration, no transactions). To use a different
+variant (e.g. the best option found by the ablation study), pass `--size-jev`:
+
+```bash
+python -m src.experiments --size-jev calibration,aggregation,transactions,threshold
+python -m src.experiments --size-jev calibration,transactions,threshold
+```
+
+`--size-jev` accepts a comma-separated list of enabled components
+(`calibration`, `threshold`, `aggregation`, `transactions`).
 
 ## Visualization
 

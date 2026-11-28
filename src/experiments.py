@@ -63,31 +63,58 @@ class Experiment:
 SMALL_SEEDS = (0, 1, 2, 3, 4)
 LARGE_SEEDS = (42,)
 
+# Default JEV config for size experiments: "fair" (plain) comparison.
+# Aggregation + threshold tuning only; no calibration, no transactions.
+SIZE_JEV_FAIR = JevSpec(calibrate=False, tune_threshold=True)
+
+
+def parse_size_jev(spec: str) -> JevSpec:
+    """Parse a comma-separated component list into a JevSpec.
+
+    Example: ``"calibration,transactions,threshold"`` enables those three and
+    disables aggregation. Used to configure the JEV variant for size
+    experiments (e.g. the best option found by the ablation study).
+    """
+    enabled = {p.strip().lower() for p in spec.split(",") if p.strip()}
+    return JevSpec(
+        calibrate="calibration" in enabled,
+        tune_threshold="threshold" in enabled,
+        include_aggregated="aggregation" in enabled,
+        include_transactions="transactions" in enabled,
+    )
+
 
 def _exp(exp_id, train, test, jev, seeds, include_classical=False, desc=""):
     return Experiment(exp_id, train, test, jev, seeds, include_classical, desc)
 
 
-EXPERIMENTS: list[Experiment] = [
-    # --- JEV ablation: disable one component at a time ---
-    # Baseline = everything on: calibration + threshold tuning + aggregation + transactions.
-    _exp("1", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="full system"),
-    _exp("2", 100, 200, JevSpec(calibrate=False, tune_threshold=True, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="calibration off"),
-    _exp("3", 100, 200, JevSpec(calibrate=True, tune_threshold=False, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="threshold tuning off"),
-    _exp("4", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=False, include_transactions=True), SMALL_SEEDS, desc="aggregation off"),
-    _exp("5", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=True, include_transactions=False), SMALL_SEEDS, desc="transactions off"),
-    # --- Size / ML-comparison (JEV vs classical vs dummy) ---
-    _exp("6", 50, 200, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 50"),
-    _exp("7", 100, 400, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 100"),
-    _exp("8", 200, 400, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 200"),
-    _exp("9", 500, 1000, JevSpec(calibrate=False, tune_threshold=True), LARGE_SEEDS, include_classical=True, desc="size 500"),
-    _exp("10", 1000, 2000, JevSpec(calibrate=False, tune_threshold=True), LARGE_SEEDS, include_classical=True, desc="size 1000"),
-    # --- Component isolation: only one component active (separate from ablation) ---
-    _exp("11", 100, 200, JevSpec(calibrate=True, tune_threshold=False, include_aggregated=False, include_transactions=False), SMALL_SEEDS, desc="only calibration"),
-    _exp("12", 100, 200, JevSpec(calibrate=False, tune_threshold=True, include_aggregated=False, include_transactions=False), SMALL_SEEDS, desc="only threshold tuning"),
-    _exp("13", 100, 200, JevSpec(calibrate=False, tune_threshold=False, include_aggregated=True, include_transactions=False), SMALL_SEEDS, desc="only aggregation"),
-    _exp("14", 100, 200, JevSpec(calibrate=False, tune_threshold=False, include_aggregated=False, include_transactions=True), SMALL_SEEDS, desc="only transactions"),
-]
+def build_experiments(size_jev: JevSpec | None = None) -> list[Experiment]:
+    """Build the experiment matrix; ``size_jev`` sets JEV for size experiments."""
+    size_jev = size_jev if size_jev is not None else SIZE_JEV_FAIR
+
+    return [
+        # --- JEV ablation: disable one component at a time ---
+        # Baseline = everything on: calibration + threshold tuning + aggregation + transactions.
+        _exp("1", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="full system"),
+        _exp("2", 100, 200, JevSpec(calibrate=False, tune_threshold=True, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="calibration off"),
+        _exp("3", 100, 200, JevSpec(calibrate=True, tune_threshold=False, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="threshold tuning off"),
+        _exp("4", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=False, include_transactions=True), SMALL_SEEDS, desc="aggregation off"),
+        _exp("5", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=True, include_transactions=False), SMALL_SEEDS, desc="transactions off"),
+        # --- Size / ML-comparison (JEV vs classical vs dummy) ---
+        _exp("6", 50, 200, size_jev, SMALL_SEEDS, include_classical=True, desc="size 50"),
+        _exp("7", 100, 400, size_jev, SMALL_SEEDS, include_classical=True, desc="size 100"),
+        _exp("8", 200, 400, size_jev, SMALL_SEEDS, include_classical=True, desc="size 200"),
+        _exp("9", 500, 1000, size_jev, LARGE_SEEDS, include_classical=True, desc="size 500"),
+        _exp("10", 1000, 2000, size_jev, LARGE_SEEDS, include_classical=True, desc="size 1000"),
+        # --- Component isolation: only one component active (separate from ablation) ---
+        _exp("11", 100, 200, JevSpec(calibrate=True, tune_threshold=False, include_aggregated=False, include_transactions=False), SMALL_SEEDS, desc="only calibration"),
+        _exp("12", 100, 200, JevSpec(calibrate=False, tune_threshold=True, include_aggregated=False, include_transactions=False), SMALL_SEEDS, desc="only threshold tuning"),
+        _exp("13", 100, 200, JevSpec(calibrate=False, tune_threshold=False, include_aggregated=True, include_transactions=False), SMALL_SEEDS, desc="only aggregation"),
+        _exp("14", 100, 200, JevSpec(calibrate=False, tune_threshold=False, include_aggregated=False, include_transactions=True), SMALL_SEEDS, desc="only transactions"),
+    ]
+
+
+EXPERIMENTS = build_experiments()
 
 
 def _load_partition(train_size, test_size, seed, cutoff_date, churn_ratio):
@@ -349,13 +376,20 @@ def run_all(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the churn experiment suite.")
-    parser.add_argument("--ids", default=None, help="Comma-separated experiment ids to run (e.g. 1a,2b).")
+    parser.add_argument("--ids", default=None, help="Comma-separated experiment ids to run (e.g. 1,2).")
     parser.add_argument("--list", action="store_true", help="List experiments and exit.")
     parser.add_argument("--cutoff", default="2017-01-31")
     parser.add_argument("--churn-ratio", type=float, default=DEFAULT_CHURN_RATIO)
+    parser.add_argument(
+        "--size-jev",
+        default="aggregation,threshold",
+        help="JEV components enabled in size experiments (comma-separated: "
+             "calibration,threshold,aggregation,transactions). Default is the "
+             "fair config 'aggregation,threshold'.",
+    )
     args = parser.parse_args()
 
-    experiments = EXPERIMENTS
+    experiments = build_experiments(parse_size_jev(args.size_jev))
 
     if args.list:
         for exp in experiments:
