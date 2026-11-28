@@ -69,17 +69,13 @@ def _exp(exp_id, train, test, jev, seeds, include_classical=False, desc=""):
 
 
 EXPERIMENTS: list[Experiment] = [
-    # --- JEV ablations (calibration / transactions / threshold) ---
-    _exp("1a", 100, 200, JevSpec(calibrate=False, tune_threshold=False), SMALL_SEEDS, desc="baseline"),
-    _exp("1b", 100, 200, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, desc="threshold effect"),
-    _exp("2a", 100, 200, JevSpec(calibrate=True, tune_threshold=False), SMALL_SEEDS, desc="calibration effect"),
-    _exp("2b", 100, 200, JevSpec(calibrate=True, tune_threshold=True), SMALL_SEEDS),
-    _exp("3a", 100, 200, JevSpec(calibrate=False, include_transactions=True, tune_threshold=False), SMALL_SEEDS, desc="transaction effect"),
-    _exp("3b", 100, 200, JevSpec(calibrate=False, include_transactions=True, tune_threshold=True), SMALL_SEEDS),
-    _exp("4a", 100, 200, JevSpec(calibrate=False, include_aggregated=False, include_transactions=True, tune_threshold=False), SMALL_SEEDS, desc="aggregation effect"),
-    _exp("4b", 100, 200, JevSpec(calibrate=False, include_aggregated=False, include_transactions=True, tune_threshold=True), SMALL_SEEDS),
-    _exp("5a", 100, 200, JevSpec(calibrate=True, include_transactions=True, tune_threshold=False), SMALL_SEEDS, desc="combined"),
-    _exp("5b", 100, 200, JevSpec(calibrate=True, include_transactions=True, tune_threshold=True), SMALL_SEEDS),
+    # --- JEV ablation: disable one component at a time ---
+    # Baseline = everything on: calibration + threshold tuning + aggregation + transactions.
+    _exp("1", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="full system"),
+    _exp("2", 100, 200, JevSpec(calibrate=False, tune_threshold=True, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="calibration off"),
+    _exp("3", 100, 200, JevSpec(calibrate=True, tune_threshold=False, include_aggregated=True, include_transactions=True), SMALL_SEEDS, desc="threshold tuning off"),
+    _exp("4", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=False, include_transactions=True), SMALL_SEEDS, desc="aggregation off"),
+    _exp("5", 100, 200, JevSpec(calibrate=True, tune_threshold=True, include_aggregated=True, include_transactions=False), SMALL_SEEDS, desc="transactions off"),
     # --- Size / ML-comparison (JEV vs classical vs dummy) ---
     _exp("6", 50, 200, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 50"),
     _exp("7", 100, 400, JevSpec(calibrate=False, tune_threshold=True), SMALL_SEEDS, include_classical=True, desc="size 100"),

@@ -28,7 +28,14 @@ import pandas as pd
 
 from src.experiments import OUTPUT_DIR
 
-ABLATION_IDS = [f"{i}{v}" for i in range(1, 6) for v in "ab"]
+ABLATION_IDS = ["1", "2", "3", "4", "5"]
+ABLATION_LABELS = {
+    "1": "full",
+    "2": "no calib.",
+    "3": "no threshold",
+    "4": "no aggreg.",
+    "5": "no transact.",
+}
 SIZE_IDS = ["6", "7", "8", "9", "10"]
 CLASSICAL_NAMES = [
     "logistic_regression",
@@ -38,10 +45,27 @@ CLASSICAL_NAMES = [
     "lightgbm",
 ]
 DEFAULT_METRICS = ["f1", "pr_auc"]
+FIG_SIZE = (4, 3)
+
+plt.rcParams.update({
+    # Global font family, style, and weight
+    "font.family": "Times New Roman",  # "sans-serif", "serif", "monospace", or a specific name like "Arial"
+    "font.style": "normal",  # "normal", "italic", "oblique"
+    "font.weight": "normal",  # "normal", "bold", or numeric (e.g., 400, 700)
+    "font.size": 14,  # Default fallback size
+
+    # Specific element sizes
+    "xtick.labelsize": 14,
+    "ytick.labelsize": 14,
+    "legend.fontsize": 12,
+    "legend.title_fontsize": 11,
+    "axes.labelsize": 12,  # X and Y axis labels
+    "axes.titlesize": 14,  # Plot title
+})
 
 
-def _ablation_sort_key(exp_id: str) -> tuple:
-    return int(exp_id[0]), 0 if exp_id[1] == "a" else 1
+def _ablation_sort_key(exp_id: str) -> int:
+    return int(exp_id)
 
 
 def _mean_std(df: pd.DataFrame, by: list[str], value: str) -> pd.DataFrame:
@@ -59,36 +83,46 @@ def _best_classical(metrics: pd.DataFrame, metric: str) -> str:
     return str(classical.groupby("model")[metric].mean().idxmax())
 
 
-def _jev_ablation_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> None:
+def _jev_ablation_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | None:
     ab = metrics[
         (metrics["model"] == "jev") & (metrics["experiment"].isin(ABLATION_IDS))
-    ].copy()
+        ].copy()
+    if ab.empty:
+        return None
+
     ab["_order"] = ab["experiment"].map(_ablation_sort_key)
     ab = ab.sort_values("_order")
 
     stats = _mean_std(ab, ["experiment"], metric)
 
-    fig, ax = plt.subplots(figsize=(10, 5))
+    x = np.arange(len(stats))
+    fig, ax = plt.subplots(figsize=FIG_SIZE)
     ax.bar(
-        stats["experiment"],
+        x,
         stats["mean"],
         yerr=stats["std"].fillna(0),
         capsize=3,
         color="#4c72b0",
     )
-    ax.set_xlabel("Experiment")
-    ax.set_ylabel(metric.replace("_", " ").title())
-    ax.set_title(f"JEV ablations (train=100, test=200) — {metric}")
+    ax.set_xticks(x)
+    ax.set_xticklabels([ABLATION_LABELS[e] for e in stats["experiment"]], rotation=45, ha="right")
+    # ax.set_xlabel("Experiment")
+    # ax.set_ylabel(metric.replace("_", " ").title())
+    # ax.set_title(f"JEV ablations (train=100, test=200) — {metric}")
     ax.set_ylim(bottom=0)
     fig.tight_layout()
 
     out = out_dir / f"jev_ablations_{metric}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
+    return out
 
 
-def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> None:
+def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | None:
     size = metrics[metrics["experiment"].isin(SIZE_IDS)].copy()
+    if size.empty:
+        return None
+
     best = _best_classical(metrics, metric)
 
     # Keep only JEV and the best classical model.
@@ -110,7 +144,7 @@ def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> None:
     x = np.arange(len(sizes))
     width = 0.38
 
-    fig, ax = plt.subplots(figsize=(10, 5))
+    fig, ax = plt.subplots(figsize=FIG_SIZE)
     for i, model in enumerate(models):
         ax.bar(
             x + i * width,
@@ -118,26 +152,29 @@ def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> None:
             width,
             yerr=stds[model],
             capsize=3,
-            label="JEV" if model == "jev" else f"{model} (best)",
+            label="JEV" if model == "jev" else model.replace("_", " "),
         )
     ax.set_xticks(x + width / 2)
     ax.set_xticklabels([str(s) for s in sizes])
-    ax.set_xlabel("Training size")
-    ax.set_ylabel(metric.replace("_", " ").title())
-    ax.set_title(f"JEV vs best classical model — {metric}")
+    # ax.set_xlabel("Training size")
+    # ax.set_ylabel(metric.replace("_", " ").title())
+    # ax.set_title(f"JEV vs best classical model — {metric}")
     ax.legend()
     ax.set_ylim(bottom=0)
+
+    # ax.set_ylim(top=1)
     fig.tight_layout()
 
     out = out_dir / f"size_{metric}.png"
     fig.savefig(out, dpi=150)
     plt.close(fig)
+    return out
 
 
 def make_charts(
-    metrics: pd.DataFrame,
-    metrics_list: list[str],
-    out_dir: Path,
+        metrics: pd.DataFrame,
+        metrics_list: list[str],
+        out_dir: Path,
 ) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     written = []
@@ -145,10 +182,12 @@ def make_charts(
     for metric in metrics_list:
         if metric not in metrics.columns:
             raise SystemExit(f"Metric {metric!r} not in metrics.csv. Columns: {list(metrics.columns)}")
-        _jev_ablation_chart(metrics, metric, out_dir)
-        _size_chart(metrics, metric, out_dir)
-        written.append(out_dir / f"jev_ablations_{metric}.png")
-        written.append(out_dir / f"size_{metric}.png")
+        for result in (
+            _jev_ablation_chart(metrics, metric, out_dir),
+            _size_chart(metrics, metric, out_dir),
+        ):
+            if result is not None:
+                written.append(result)
 
     return written
 

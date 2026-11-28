@@ -10,8 +10,9 @@ Churn-prediction experiment suite. Run via `python -m src.experiments`.
   decision threshold the same way — `TunedThresholdClassifierCV` with
   `scoring=f1`, `pos_label=1`, `zero_division=0`. When tuning is disabled, the
   threshold is fixed at `0.5`.
-- **Threshold tuning is an ablation dimension** on the JEV experiments
-  (`a` = off / `b` = on). Size experiments always tune.
+- **One-component-at-a-time ablation**: Experiments 1–5 start from the full
+  system and disable exactly one component each — calibration, threshold
+  tuning, aggregation, or transactions.
 - **No JEV-vs-ML comparison at tiny sizes**: Experiments 1–5 are JEV-only
   ablations. Classical + dummy baselines enter only in the size experiments
   (6–10), where training sets are large enough for a fair comparison.
@@ -45,20 +46,15 @@ Deterministic; threshold tuning disabled (meaningless for constant outputs).
 
 ## Experiment matrix
 
-### JEV ablations (JEV only) — train=100, test=200
+### JEV ablations (JEV only) — train=100, test=200, one component off at a time
 
-| id | calibration | transactions | aggregated | threshold | purpose |
+| id | calibration | threshold tuning | aggregation | transactions | disabled |
 |---|---|---|---|---|---|
-| 1a | off | — | on | off (0.5) | baseline |
-| 1b | off | — | on | on | threshold effect |
-| 2a | on | — | on | off | calibration effect (vs 1a) |
-| 2b | on | — | on | on | |
-| 3a | off | on | on | off | transaction effect (vs 1a) |
-| 3b | off | on | on | on | |
-| 4a | off | on | **off** | off | aggregation effect (vs 3a) |
-| 4b | off | on | **off** | on | |
-| 5a | on | on | on | off | combined (vs 3a, 2a) |
-| 5b | on | on | on | on | |
+| 1 | on | on | on | on | — (full system) |
+| 2 | **off** | on | on | on | calibration |
+| 3 | on | **off** | on | on | threshold tuning |
+| 4 | on | on | **off** | on | aggregation |
+| 5 | on | on | on | **off** | transactions |
 
 ### Size / ML comparison — JEV + 5 classical + 2 dummy, no calibration, no transactions, threshold on
 
@@ -110,7 +106,7 @@ keeps the results of every finished experiment.
 ```bash
 python -m src.experiments --list
 python -m src.experiments                     # run all
-python -m src.experiments --ids 1a,2b         # run a subset
+python -m src.experiments --ids 1,2           # run a subset
 python -m src.experiments --ids 10            # largest (timing comparison)
 ```
 
@@ -123,7 +119,8 @@ python -m src.visualize --metrics f1,log_loss
 
 Writes to `data/output/experiments/charts/`:
 
-- `jev_ablations_{metric}.png` — experiments 1a–5b (JEV only), error bars = std
+- `jev_ablations_{metric}.png` — experiments 1–5 (JEV only), x = disabled
+  component, error bars = std
 - `size_{metric}.png` — experiments 6–10 (x = training size), JEV vs best
   classical model; error bars only where multiple seeds ran (6–8)
 
@@ -131,7 +128,8 @@ Writes to `data/output/experiments/charts/`:
 
 - Threshold tuning on `train=50` (~3 churn) is near-noise; treat F1-at-threshold
   at small sizes as unstable, rely on `pr_auc`.
-- Calibration (Exp 2, 5) fits Platt on ~6 positive examples — expect small,
+- Calibration (Exp 1–3, 5) fits Platt on ~6 positive examples — expect small,
   noisy effects.
-- Experiments 3–5 compare payloads **and** prompts (the prompt gains a
-  transactions section); acknowledge this when interpreting.
+- Experiments 1, 2, 4, 5 include the transactions section, so the prompt and
+  payload differ from Experiment 3's aggregated-only config; acknowledge this
+  when interpreting ablation 4 vs 5.
