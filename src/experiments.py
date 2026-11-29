@@ -33,7 +33,7 @@ from src.utils.eval import score_model
 from src.utils.features import aggregate, engineer_features
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT_DIR = ROOT / "data" / "output" / "experiments"
+OUTPUT_DIR = ROOT / "data" / "output" / "experiments" / "v2"
 
 load_dotenv(ROOT / ".env")
 
@@ -180,8 +180,10 @@ def _row(
         "seed": seed,
         "model": model_name,
         "description": exp.description,
-        "train_size": n_train,
-        "test_size": n_test,
+        "train_size": exp.train_size,
+        "test_size": exp.test_size,
+        "n_train": n_train,
+        "n_test": n_test,
         "n_train_churn": int(y_train.sum()),
         "n_test_churn": int(y_test.sum()),
         "calibrate": exp.jev.calibrate if model_name == "jev" else None,

@@ -28,22 +28,22 @@ import pandas as pd
 
 from src.experiments import OUTPUT_DIR
 
-ABLATION_IDS = ["1", "2", "3", "4", "5"]
+ABLATION_IDS = [1, 2, 3, 4, 5]
 ABLATION_LABELS = {
-    "1": "full",
-    "2": "no calib.",
-    "3": "no threshold",
-    "4": "no aggreg.",
-    "5": "no transact.",
+    1: "full",
+    2: "- calib.",
+    3: "- threshold",
+    4: "- aggreg.",
+    5: "- transact.",
 }
-ISOLATION_IDS = ["11", "12", "13", "14"]
+ISOLATION_IDS = [11, 12, 13, 14]
 ISOLATION_LABELS = {
-    "11": "only calib.",
-    "12": "only threshold",
-    "13": "only aggreg.",
-    "14": "only transact.",
+    11: "only calib.",
+    12: "only threshold",
+    13: "only aggreg.",
+    14: "only transact.",
 }
-SIZE_IDS = ["6", "7", "8", "9", "10"]
+SIZE_IDS = [6, 7, 8, 9, 10]
 CLASSICAL_NAMES = [
     "logistic_regression",
     "random_forest",
@@ -88,8 +88,8 @@ def _best_classical(metrics: pd.DataFrame, metric: str) -> str:
 
 def _single_series_chart(
     metrics: pd.DataFrame,
-    ids: list[str],
-    labels: dict[str, str],
+    ids: list[int],
+    labels: dict[int, str],
     metric: str,
     filename: str,
     out_dir: Path,
@@ -101,8 +101,7 @@ def _single_series_chart(
     if sub.empty:
         return None
 
-    sub["_order"] = sub["experiment"].astype(int)
-    sub = sub.sort_values("_order")
+    sub = sub.sort_values("experiment")
 
     stats = _mean_std(sub, ["experiment"], metric)
 
@@ -147,13 +146,20 @@ def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | Non
 
     best = _best_classical(metrics, metric)
 
-    # Keep only JEV and the best classical model.
-    size = size[size["model"].isin(["jev", best])]
+    # JEV, best classical model, and both dummy baselines.
+    models = ["jev", best, "dummy_prior", "dummy_uniform"]
+    size = size[size["model"].isin(models)]
     size["train_size"] = size["train_size"].astype(int)
 
     # X axis = training size, sorted ascending.
     sizes = sorted(size["train_size"].unique())
-    models = ["jev", best]
+
+    def label(model: str) -> str:
+        return {
+            "jev": "JEV",
+            "dummy_prior": "prior (dummy)",
+            "dummy_uniform": "uniform (dummy)",
+        }.get(model, model.replace("_", " "))
 
     means = {}
     stds = {}
@@ -164,7 +170,7 @@ def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | Non
         stds[model] = [stats.loc[s, "std"] if pd.notna(stats.loc[s, "std"]) else 0.0 for s in sizes]
 
     x = np.arange(len(sizes))
-    width = 0.38
+    width = 0.8 / len(models)
 
     fig, ax = plt.subplots(figsize=FIG_SIZE)
     for i, model in enumerate(models):
@@ -174,9 +180,9 @@ def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | Non
             width,
             yerr=stds[model],
             capsize=3,
-            label="JEV" if model == "jev" else model.replace("_", " "),
+            label=label(model),
         )
-    ax.set_xticks(x + width / 2)
+    ax.set_xticks(x + width * (len(models) - 1) / 2)
     ax.set_xticklabels([str(s) for s in sizes])
     # ax.set_xlabel("Training size")
     # ax.set_ylabel(metric.replace("_", " ").title())
@@ -184,7 +190,7 @@ def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | Non
     ax.legend()
     ax.set_ylim(bottom=0)
 
-    # ax.set_ylim(top=1)
+    ax.set_ylim(top=1)
     fig.tight_layout()
 
     out = out_dir / f"size_{metric}.png"
@@ -199,6 +205,8 @@ def make_charts(
         out_dir: Path,
 ) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    metrics = metrics.copy()
+    metrics["experiment"] = metrics["experiment"].astype(int)
     written = []
 
     for metric in metrics_list:

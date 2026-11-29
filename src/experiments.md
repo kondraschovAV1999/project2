@@ -88,6 +88,9 @@ Per (experiment, seed, model):
 - `log_loss`, `roc_auc`, `pr_auc` (probability / ranking)
 - `accuracy`, `balanced_accuracy`, `precision`, `recall`, `f1` (at tuned/fixed threshold)
 - `threshold` (the threshold actually used)
+- `train_size` / `test_size` — requested (nominal) sizes
+- `n_train` / `n_test` — actual rows used (fewer than nominal when sampled
+  users have no transactions before the cutoff)
 
 `pr_auc` is the headline ranking metric at 6% churn (ROC-AUC is optimistic on
 heavy imbalance).
@@ -151,7 +154,8 @@ Writes to `data/output/experiments/charts/`:
 - `component_isolation_{metric}.png` — experiments 11–14 (JEV only), x = active
   component, error bars = std
 - `size_{metric}.png` — experiments 6–10 (x = training size), JEV vs best
-  classical model; error bars only where multiple seeds ran (6–8)
+  classical model vs prior/uniform dummies; error bars only where multiple
+  seeds ran (6–8)
 
 ## Caveats
 
