@@ -15,42 +15,52 @@ DEFAULT_CHURN_RATIO = 0.06
 
 
 def sample_splits(
-    train_size: int = 50,
-    seed: int = 42,
-    churn_ratio: float = DEFAULT_CHURN_RATIO,
+        train_size: int = 50,
+        test_size: int = 2000,
+        seed: int = 42,
+        churn_ratio: float = DEFAULT_CHURN_RATIO,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Sample disjoint train and test user sets from train.csv.
 
-    Train: `train_size` users at ~`churn_ratio` churn (natural prevalence).
-    Test:  balanced, `2 * train_size` users (train_size churn + train_size non-churn),
-           disjoint from train. Counts are capped when a class runs out.
+    Both splits preserve ~`churn_ratio` (natural prevalence).
+    Sampling `test_df` first with a fixed `test_seed` ensures the test set
+    stays identical across all `train_size` and `seed` values.
     """
-    con = duckdb.connect()
-    train_all = con.execute(
-        f"SELECT msno, is_churn FROM read_csv_auto('{TRAIN_PATH}')"
-    ).df()
+    with duckdb.connect() as con:
+        all_users = con.execute(
+            f"SELECT msno, is_churn FROM read_csv_auto('{TRAIN_PATH}')"
+        ).df()
 
-    churn = train_all[train_all["is_churn"] == 1]
-    non_churn = train_all[train_all["is_churn"] == 0]
+    churn = all_users[all_users["is_churn"] == 1]
+    non_churn = all_users[all_users["is_churn"] == 0]
 
-    n_train_churn = min(max(1, round(train_size * churn_ratio)), len(churn))
-    n_train_non = min(train_size - n_train_churn, len(non_churn))
+    # 1. Sample fixed test set FIRST at natural prevalence (6%)
+    n_test_churn = min(max(1, round(test_size * churn_ratio)), len(churn))
+    n_test_non = min(test_size - n_test_churn, len(non_churn))
 
-    train_churn = churn.sample(n=n_train_churn, random_state=seed)
-    train_non = non_churn.sample(n=n_train_non, random_state=seed + 1)
+    test_churn = churn.sample(n=n_test_churn, random_state=seed)
+    test_non = non_churn.sample(n=n_test_non, random_state=seed)
 
-    test_per_class = train_size
-    remaining_churn = churn.drop(index=train_churn.index)
-    remaining_non = non_churn.drop(index=train_non.index)
+    # 2. Sample train set from the remaining disjoint users at natural prevalence (6%)
+    remaining_churn = churn.drop(index=test_churn.index)
+    remaining_non = non_churn.drop(index=test_non.index)
 
-    n_test_churn = min(test_per_class, len(remaining_churn))
-    n_test_non = min(test_per_class, len(remaining_non))
+    n_train_churn = min(max(1, round(train_size * churn_ratio)), len(remaining_churn))
+    n_train_non = min(train_size - n_train_churn, len(remaining_non))
 
-    test_churn = remaining_churn.sample(n=n_test_churn, random_state=seed + 2)
-    test_non = remaining_non.sample(n=n_test_non, random_state=seed + 3)
+    train_churn = remaining_churn.sample(n=n_train_churn, random_state=seed)
+    train_non = remaining_non.sample(n=n_train_non, random_state=seed)
 
-    train_df = pd.concat([train_churn, train_non])
-    test_df = pd.concat([test_churn, test_non])
+    train_df = (
+        pd.concat([train_churn, train_non])
+        .sample(frac=1, random_state=seed)
+        .reset_index(drop=True)
+    )
+    test_df = (
+        pd.concat([test_churn, test_non])
+        .sample(frac=1, random_state=seed)
+        .reset_index(drop=True)
+    )
     return train_df, test_df
 
 

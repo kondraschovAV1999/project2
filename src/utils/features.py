@@ -12,7 +12,7 @@ AGG_FEATURES = (
     "avg_membership_duration",
     "total_amount_paid",
     "avg_amount_paid",
-    "total_discount",
+    # "total_discount",
     "unique_plans",
     "avg_total_sec",
     "std_total_sec",

@@ -147,7 +147,7 @@ def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | Non
     best = _best_classical(metrics, metric)
 
     # JEV, best classical model, and both dummy baselines.
-    models = ["jev", best, "dummy_prior", "dummy_uniform"]
+    models = ["jev", best, "dummy_uniform"]
     size = size[size["model"].isin(models)]
     size["train_size"] = size["train_size"].astype(int)
 
@@ -157,8 +157,8 @@ def _size_chart(metrics: pd.DataFrame, metric: str, out_dir: Path) -> Path | Non
     def label(model: str) -> str:
         return {
             "jev": "JEV",
-            "dummy_prior": "prior (dummy)",
-            "dummy_uniform": "uniform (dummy)",
+            "dummy_prior": "Prior",
+            "dummy_uniform": "Uniform",
         }.get(model, model.replace("_", " "))
 
     means = {}
